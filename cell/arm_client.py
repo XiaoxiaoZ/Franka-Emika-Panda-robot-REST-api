@@ -144,6 +144,17 @@ class HttpArm:
             return Path(pts)
         return plan
 
+    def path_checker(self, mount):
+        """path_ok for the cell: the arm checks a joint path against its own
+        scene (self-collision, its private walls/limits), shown the others."""
+        def ok(path, obstacles):
+            self.show_obstacles(obstacles, mount)
+            # Joint limits need no check: both ends come from the arm's own plans
+            # and a box of limits is convex, so the straight line stays inside.
+            r = self._post("/plan/check_trajectory", {"points": path.waypoints.tolist(), "max_step_rad": 0.02})
+            return bool(r.get("valid"))
+        return ok
+
     # ---- execution
     def start(self, path, velocity_scaling=0.5):
         r = self._post("/plan/from_path", {"points": path.waypoints.tolist()})
@@ -162,70 +173,19 @@ class HttpArm:
         return np.array(self._get("/joints")["positions"], float)
 
 
-_OFF = 1 << 20                                     # voxel index offset (keys stay positive)
-
-
-def _key(ix):
-    ix = ix.astype(np.int64) + _OFF
-    return (ix[:, 2] << 42) | (ix[:, 1] << 21) | ix[:, 0]
-
-
-def _unkey(k):
-    m = (1 << 21) - 1
-    return np.stack([k & m, (k >> 21) & m, k >> 42], axis=1) - _OFF
-
-
-def piece_voxels(p, voxel):
-    """Voxel keys a piece may touch (cached on the piece). A voxel is dropped
-    only if the piece provably cannot touch it: capsules/spheres by exact
-    distance from the voxel centre, other convex pieces by a
-    separating-direction certificate."""
-    ck = ("voxels", voxel)
-    if ck in p.cache:
-        return p.cache[ck]
-    half = voxel * math.sqrt(3) / 2
-    lo = np.floor((p.lo - half) / voxel).astype(int)
-    hi = np.floor((p.hi + half) / voxel).astype(int)
-    ix = np.stack(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij"), -1).reshape(-1, 3)
-    c = (ix + 0.5) * voxel
-    if p.kind in ("capsule", "sphere"):
-        a, b = p.points[0], p.points[-1]
-        d = b - a
-        dd = float(d @ d)
-        t = np.zeros(len(c)) if dd == 0 else np.clip((c - a) @ d / dd, 0, 1)
-        keep = np.linalg.norm(c - (a + np.outer(t, d)), axis=1) <= p.radius + half
-    else:
-        u = c - p.points.mean(axis=0)
-        n = np.linalg.norm(u, axis=1, keepdims=True)
-        u = np.divide(u, n, out=np.zeros_like(u), where=n > 0)
-        lb = np.einsum("ij,ij->i", u, c) - (u @ p.points.T).max(axis=1)   # certified gap along u
-        keep = lb <= p.radius + half
-    k = _key(ix[keep])
-    p.cache[ck] = k
-    return k
-
-
-def region_voxels(region, voxel):
-    """Voxelisation is a homomorphism from (regions, ∪) to (voxel sets, ∪):
-    the cover of a union is the union of the (cached) covers of its pieces."""
-    if region.is_empty():
-        return np.zeros(0, np.int64)
-    return np.unique(np.concatenate([piece_voxels(p, voxel) for p in region.pieces]))
-
-
 def voxel_boxes(region, voxel):
     """Cover a region with axis-aligned boxes ((center), (size)) on a grid.
     Sound (see piece_voxels); the cover extends at most voxel*sqrt(3) beyond
     the region -- keep that below the cell's delta, or the cover can reach
     the planning arm itself. Voxels are merged into runs along x, runs into
     rectangles along y (vectorised)."""
-    k = region_voxels(region, voxel)
+    k = rg.region_voxels(region, voxel)
     if k.size == 0:
         return []
     # runs along x: consecutive keys differ by 1 within one (y, z) row
     start = np.r_[True, np.diff(k) != 1]
     sid = np.cumsum(start) - 1
-    first = _unkey(k[start])
+    first = rg.unkey(k[start])
     length = np.bincount(sid)
     x0, y, z = first[:, 0], first[:, 1], first[:, 2]
     # rectangles: runs with equal (z, x0, length) and consecutive y

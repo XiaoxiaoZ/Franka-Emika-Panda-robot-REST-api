@@ -25,7 +25,8 @@ def build(rng, eps_joint=0.0, env=None, homes=((math.pi, 0, 0), (math.pi, 0, 0))
     arms, models = [], {}
     for (name, mnt), home in zip(mounts.items(), homes):
         sw = make_sweeper(toy, mnt, h=H, tracking_eps=toy.lipschitz() * eps_joint)
-        arms.append(Arm(name, home, sw, make_planner(sw, D, rng)))
+        arms.append(Arm(name, home, sw, make_planner(sw, D, rng),
+                        path_ok=lambda path, obstacles: True))      # planar toy: no self-collision
         models[name] = (toy, mnt)
     return Cell(D, arms, env=env), models
 
@@ -112,8 +113,9 @@ class TestCellSim(unittest.TestCase):
             done = sum(r.status == "done" for r in reqs)
             yields = sum(e[0] == "yield" for e in cell.events)
             both = 0
+            contracts = sum(e[0] == "contract" for e in cell.events)
             print(f"\n  seed {seed}: {done}/{len(reqs)} done, {ticks} ticks, "
-                  f"{yields} yields, min distance {min_d*1000:.1f} mm")
+                  f"{yields} yields, {contracts} contractions, min distance {min_d*1000:.1f} mm")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from .frames import Belief
 from .sweep import Tether
 
 ENV = "env"
+_PENDING = object()          # _try_grant: the plan is still being computed
 
 
 class LayoutError(Exception):
@@ -51,12 +52,15 @@ class LayoutError(Exception):
 
 class Arm:
     """What the cell needs from one arm: a home configuration, a sound
-    Sweeper built from its contract, and its (black-box) planner
-    planner(q_from, q_to, obstacles) -> Path | None, obstacles in the cell frame."""
+    Sweeper built from its contract, its (black-box) planner
+    planner(q_from, q_to, obstacles) -> Path | None (obstacles in the cell
+    frame), and optionally path_ok(path, obstacles) -> bool: the arm's own
+    check (self-collision, limits, its private constraints) of a joint path
+    the cell made up -- needed to contract tethers with straight shortcuts."""
 
-    def __init__(self, name, home, sweeper, planner):
+    def __init__(self, name, home, sweeper, planner, path_ok=None):
         self.name, self.home = name, np.asarray(home, float)
-        self.sweeper, self.planner = sweeper, planner
+        self.sweeper, self.planner, self.path_ok = sweeper, planner, path_ok
 
 
 class Request:
@@ -67,6 +71,7 @@ class Request:
         self.arm, self.goal = arm, np.asarray(goal, float)
         self.ticket = None
         self.claim = None             # (Path, Swept) planned against the homes
+        self.future = None            # background plan (parallel mode); verified before use
         self.tried = None             # what the world looked like at the last failed attempt
         self.status = "pending"       # pending | waiting | moving | done | infeasible
 
@@ -84,8 +89,14 @@ class Motion:
 
 
 class Cell:
-    def __init__(self, domain, arms, env=None, tighten=True):
-        self.domain, self.tighten = domain, tighten
+    def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False):
+        self.domain, self.tighten, self.parallel = domain, tighten, parallel_planning
+        self._pool = None
+        if parallel_planning:
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(max_workers=2 * len(arms), thread_name_prefix="cell-plan")
+        self._maintained = set()                         # ids of tethers already contracted/tightened
+        self._maint_job = None                           # (arm, tether, future) in parallel mode
         self.arms = {a.name: a for a in arms}
         if ENV in self.arms:
             raise ValueError(f"'{ENV}' is reserved")
@@ -118,9 +129,14 @@ class Cell:
         return not self.busy and not self.queue and not any(self.local.values())
 
     def tick(self):
-        """Admit, grant, claim and yield. Returns the motions to start now."""
+        """Admit, grant, claim and yield. Returns the motions to start now.
+        In parallel mode planning runs in the background: a request whose
+        plan is not ready is simply skipped this tick (pending, not blocked).
+        When nothing starts, idle arms' tethers are contracted (maintenance)."""
         started = []
         self._admit()
+        if self.parallel:
+            self._speculate()
         older_claims, older_sig = self.domain.empty(), ()
         for i, req in enumerate(list(self.queue)):
             if req.arm in self.busy:                     # being yielded right now
@@ -129,6 +145,11 @@ class Cell:
                     older_sig += ((req.id, id(req.claim)),)
                 continue
             m = self._try_grant(req, older_claims, head=(i == 0), older_sig=older_sig)
+            if m is _PENDING:
+                if req.claim:
+                    older_claims = self.domain.join(older_claims, req.claim[1].region())
+                    older_sig += ((req.id, id(req.claim)),)
+                continue
             if m:
                 started.append(m)
                 continue
@@ -139,7 +160,13 @@ class Cell:
             older_sig += ((req.id, id(req.claim)),)
             if i == 0:
                 started.extend(self._yield_for(req.arm, claim_region))
+        if not started:
+            self._maintain()
         return started
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
 
     def arrived(self, arm):
         """The motion of `arm` finished (the arm is at motion.path.end)."""
@@ -154,8 +181,8 @@ class Cell:
         else:
             m.request.status = "done"
             self.events.append(("done", arm, m.request.id))
-            if self.tighten:
-                self._tighten(arm)
+            # tether contraction happens off the critical path (_maintain) or on
+            # demand (_yield_for), not here
 
     def refine_mount(self, name, measured):
         """Combine a new calibration of `name`'s placement with what the cell
@@ -207,6 +234,64 @@ class Cell:
 
     # ---- rules ----------------------------------------------------------------------
 
+    def _speculate(self):
+        """Start background plans (parallel mode), never waiting for them:
+          - each waiting request of an idle arm, from where the arm is, unless
+            nothing it must avoid changed since its last failed attempt;
+          - the next request of an arm that is still MOVING, from where its
+            motion will end (pipelining: the plan is ready on arrival).
+        A plan is only a proposal: it is swept and checked by the algebra
+        before anything is granted, so planning against a slightly stale
+        picture can cost a retry but never safety."""
+        older, sig = self.domain.empty(), ()
+        for i, req in enumerate(self.queue):
+            n = req.arm
+            if n not in self.busy and req.future is None and not (i == 0 and req.claim is not None) \
+                    and req.tried != self._seen(n, sig):
+                req.future = self._pool.submit(self.arms[n].planner, self.tethers[n].here, req.goal,
+                                               self.domain.join(self.res.others(n), older))
+            if req.claim is not None:
+                older = self.domain.join(older, req.claim[1].region())
+                sig += ((req.id, id(req.claim)),)
+        for n, m in self.busy.items():
+            if m.kind == "move" and self.local[n] and self.local[n][0].future is None:
+                req = self.local[n][0]
+                req.future = self._pool.submit(self.arms[n].planner, m.path.end, req.goal,
+                                               self.domain.join(self.res.others(n), older))
+                self.events.append(("prefetch", n, req.id))
+
+    def _maintain(self):
+        """Idle time: contract (or tighten) the tether of one idle arm that
+        has not been looked at since it last changed. In parallel mode the
+        candidate is computed in the background and only verified and
+        installed here (it must still be this arm's tether, stay clear of
+        every waiting claim, and be compatible)."""
+        if not self.tighten:
+            return
+        if self._maint_job is not None:
+            n, t, f = self._maint_job
+            if not f.done():
+                return
+            self._maint_job = None
+            try:
+                new = f.result()
+            except Exception:
+                new = None
+            if new is not None and n not in self.busy and self.tethers[n] is t:
+                self._install_contraction(n, t, new)
+            return
+        for n in self.arms:
+            t = self.tethers[n]
+            if n in self.busy or id(t) in self._maintained or t.path.n_segments <= 1:
+                continue
+            self._maintained.add(id(t))
+            if self.parallel and self.arms[n].path_ok is not None:
+                self._maint_job = (n, t, self._pool.submit(self._contraction_candidate, n, t,
+                                                           self.res.others(n), None))
+            elif not self._contract(n):
+                self._tighten(n)
+            return
+
     def _admit(self):
         waiting = {r.arm for r in self.queue}
         for n, q in self.local.items():
@@ -230,6 +315,11 @@ class Cell:
         self.events.append(("grant", n, req.id, req.ticket))
         return m
 
+    def _seen(self, n, older_sig):
+        """What a request of arm n must avoid, as a cheap signature."""
+        return (tuple((o, id(r)) for o, r in sorted(self.res._m.items(), key=lambda kv: str(kv[0])) if o != n),
+                older_sig, tuple(self.tethers[n].here))
+
     def _try_grant(self, req, older_claims, head, older_sig=()):
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
@@ -237,12 +327,23 @@ class Cell:
             return self._grant(req, *req.claim)
         # Event-driven: re-plan only if what this request must avoid changed since
         # its last failed attempt (others' regions, older claims, its own start).
-        seen = (tuple((o, id(r)) for o, r in sorted(self.res._m.items(), key=lambda kv: str(kv[0])) if o != n),
-                older_sig, tuple(here))
+        seen = self._seen(n, older_sig)
         if req.tried == seen:
             return None
-        obstacles = self.domain.join(self.res.others(n), older_claims)
-        path = arm.planner(here, req.goal, obstacles)
+        if self.parallel:
+            f = req.future
+            if f is None or not f.done():
+                return _PENDING                          # planning in the background
+            req.future = None
+            try:
+                path = f.result()
+            except Exception:
+                path = None
+            if path is not None and not np.allclose(path.start, here, atol=1e-6):
+                return _PENDING                          # planned from a stale start: replan
+        else:
+            obstacles = self.domain.join(self.res.others(n), older_claims)
+            path = arm.planner(here, req.goal, obstacles)
         if path is None or not np.allclose(path.start, here, atol=1e-6) \
                 or not np.allclose(path.end, req.goal, atol=1e-6):
             req.tried = seen
@@ -281,6 +382,9 @@ class Cell:
                 raise LawViolation("a claim was verified against the environment")
             if j in self.busy:
                 continue                                 # finishes first, then yields
+            if self._contract(j, avoid=claim_region):    # a yield without moving
+                self.events.append(("yield_by_contraction", j, arm))
+                continue
             k = self.tethers[j].longest_prefix_separated(self.domain, claim_region)
             if k is None:
                 raise LawViolation(f"claim of {arm} overlaps the home of {j}")
@@ -290,6 +394,59 @@ class Cell:
             self.events.append(("yield", j, arm, k))
             out.append(m)
         return out
+
+    @staticmethod
+    def _size(tether):
+        """Cheap size proxy (only used to choose, never for safety): summed
+        bounding-box volumes of the per-segment regions (cached)."""
+        regs = (tether.swept.at_start,) + tether.swept.segments
+        return sum(float(np.prod(hi - lo)) for lo, hi in (r.bounds() for r in regs if not r.is_empty()))
+
+    def _contraction_candidate(self, n, t, others, avoid):
+        """A shorter tether for arm n: its first k segments, then straight
+        from waypoint k to here. The prefix's sweep is reused (functor:
+        sweep(prefix) = prefix(sweep)); only the shortcut is swept, and the
+        arm checks it (path_ok). k = 0 (straight from home) first. Returns a
+        Tether or None; changes nothing (safe to run in the background)."""
+        from .sweep import Path
+        arm = self.arms[n]
+        if arm.path_ok is None or t.path.n_segments <= 1:
+            return None
+        size, W = self._size(t), t.path.waypoints
+        for k in sorted({0, t.path.n_segments // 2}):
+            if k >= t.path.n_segments - 1:
+                continue
+            line = Path([W[k], t.here])
+            new = Tether(t.path.prefix(k).then(line), t.swept.prefix(k).then(arm.sweeper(line)))
+            if avoid is None and self._size(new) >= size:
+                continue
+            if avoid is not None and not self.domain.separated(new.region(), avoid):
+                continue
+            if not self.domain.separated(new.region(), others):
+                continue
+            if arm.path_ok(line, others):
+                return new
+        return None
+
+    def _install_contraction(self, n, t, new):
+        """Verify against the CURRENT state and install."""
+        claims = join_all(self.domain, [r.claim[1].region() for r in self.queue if r.claim and r.arm != n])
+        reg = new.region()
+        if not self.domain.separated(reg, claims):          # never into space promised to a waiting request
+            return False
+        try:
+            self.res = self.res.with_region(n, reg)
+        except Conflict:
+            return False
+        self.tethers[n] = new
+        self.events.append(("contract", n, int(new.path.n_segments), int(t.path.n_segments)))
+        return True
+
+    def _contract(self, n, avoid=None):
+        """Synchronous contraction (on demand, or without a thread pool)."""
+        t = self.tethers[n]
+        new = self._contraction_candidate(n, t, self.res.others(n), avoid)
+        return new is not None and self._install_contraction(n, t, new)
 
     def _tighten(self, n):
         arm, t = self.arms[n], self.tethers[n]

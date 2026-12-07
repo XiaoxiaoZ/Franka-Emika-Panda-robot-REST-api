@@ -123,6 +123,8 @@ def main():
     ap.add_argument("--obs-sigma", type=float, default=0.002, help="observation noise (m)")
     ap.add_argument("--calib-poses", type=int, default=4,
                     help="B first visits this many spread poses near its home (a calibration routine)")
+    ap.add_argument("--contract", type=int, default=1, help="contract tethers with straight shortcuts")
+    ap.add_argument("--parallel", type=int, default=1, help="speculative parallel planning")
     ap.add_argument("--label", default=None)
     args = ap.parse_args()
     rng = np.random.default_rng(7)
@@ -148,8 +150,9 @@ def main():
     print("belief B:", belief["B"])
     D = MetricDomain(args.delta)
     cell = Cell(D, [Arm(n, HOME, a.sweeper(belief[n], max_inflation=args.max_inflation),
-                        a.planner(lambda n=n: belief[n]))
-                    for n, a in arms.items()])
+                        a.planner(lambda n=n: belief[n]),
+                        path_ok=a.path_checker(lambda n=n: belief[n]) if args.contract else None)
+                    for n, a in arms.items()], parallel_planning=args.parallel)
     calibrations, refusals, seen_B, tried_at = [], [], [], -1
 
     # tasks: both arms reach into the shared middle -- the first goal is the SAME
@@ -185,22 +188,32 @@ def main():
     open_req = {n: None for n in arms}
     running = {}                                                         # arm -> (plan_id, Motion)
     both_moving = 0.0
+    phase = {"tick": 0.0, "show_obstacles": 0.0, "start": 0.0, "arrived": 0.0, "poll": 0.0}
     last = time.time()
     reqs = []
     try:
         while time.time() - t0 < args.max_minutes * 60:
             for n in arms:
                 r = open_req[n]
-                if (r is None or r.status in ("done", "infeasible")) and tasks[n]:
+                # queue the next task as soon as the previous one is granted, so the
+                # cell can plan it while the arm moves (pipelining)
+                if (r is None or r.status in ("moving", "done", "infeasible")) and tasks[n]:
                     open_req[n] = cell.request(n, tasks[n].pop(0))
                     reqs.append(open_req[n])
-            for m in cell.tick():
+            _t = time.perf_counter()
+            started_now = cell.tick()
+            phase["tick"] += time.perf_counter() - _t
+            for m in started_now:
                 if m.arm == "B":
                     seen_B.extend(m.path.waypoints.tolist())       # configurations A's camera saw
                 # the arm checks the path against its own scene: show it what the
                 # others hold NOW (the grant guarantees separation from it)
+                _t = time.perf_counter()
                 arms[m.arm].show_obstacles(cell.res.others(m.arm), belief[m.arm])
+                phase["show_obstacles"] += time.perf_counter() - _t
+                _t = time.perf_counter()
                 pid = arms[m.arm].start(m.path, velocity_scaling=args.speed)
+                phase["start"] += time.perf_counter() - _t
                 running[m.arm] = (pid, m)
                 print(f"[{time.time() - t0:6.1f}s] {m.arm} start {m.kind:7s} "
                       f"({m.path.n_segments} seg){'  req#%d' % m.request.id if m.request else ''}")
@@ -209,12 +222,16 @@ def main():
                 both_moving += now - last
             last = now
             for n, (pid, m) in list(running.items()):
+                _t = time.perf_counter()
                 e = arms[n].execution()
+                phase["poll"] += time.perf_counter() - _t
                 if e.get("plan_id") == pid and e["state"] in ("succeeded", "failed"):
                     if e["state"] == "failed":
                         raise RuntimeError(f"{n}: execution failed: {e.get('error')}")
                     del running[n]
+                    _t = time.perf_counter()
                     cell.arrived(n)
+                    phase["arrived"] += time.perf_counter() - _t
                     print(f"[{now - t0:6.1f}s] {n} arrived ({m.kind})")
             if mon.error:
                 raise RuntimeError(mon.error)
@@ -248,6 +265,7 @@ def main():
         else:
             raise RuntimeError("time limit")
     finally:
+        cell.close()
         mon.stop_flag = True
         mon.join(2)
         for n in running:                                                # leave nothing moving
@@ -265,8 +283,10 @@ def main():
         "done": sum(r.status == "done" for r in reqs), "infeasible": sum(r.status == "infeasible" for r in reqs),
         "yields": sum(e[0] == "yield" for e in cell.events),
         "tightens": sum(e[0] == "tighten" for e in cell.events),
+        "contractions": sum(e[0] == "contract" for e in cell.events),
         "min_distance_m": round(mon.min_d, 4), "monitor_samples": len(mon.samples),
         "both_moving_fraction": round(both_moving / elapsed, 3),
+        "coordinator_phases_s": {k: round(v, 2) for k, v in phase.items()},
         "arm_stats": {n: a.stats for n, a in arms.items()},
     }
     print(json.dumps(summary, indent=1))

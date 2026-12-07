@@ -25,6 +25,8 @@ projections of the two cores are at least δ + r_a + r_b apart, which is a
 proof of the distance bound for convex sets. The iterative search
 (Gilbert / Frank-Wolfe on the Minkowski difference) only *finds* v.
 """
+import math
+
 import numpy as np
 
 _EPS = 1e-9          # numeric slack, always applied in the pessimistic direction
@@ -389,3 +391,61 @@ def distance_bounds(a, b):
             l, u = piece_distance_bounds(pa, pb)
             lo, hi = min(lo, l), min(hi, u)
     return lo, hi
+
+
+# ---- voxel covers ---------------------------------------------------------------------
+
+_OFF = 1 << 20                                     # voxel index offset (keys stay positive)
+
+
+def _key(ix):
+    ix = ix.astype(np.int64) + _OFF
+    return (ix[:, 2] << 42) | (ix[:, 1] << 21) | ix[:, 0]
+
+
+def unkey(k):
+    m = (1 << 21) - 1
+    return np.stack([k & m, (k >> 21) & m, k >> 42], axis=1) - _OFF
+
+
+def piece_voxels(p, voxel):
+    """Voxel keys a piece may touch (cached on the piece). A voxel is dropped
+    only if the piece provably cannot touch it: capsules/spheres by exact
+    distance from the voxel centre, other convex pieces by a
+    separating-direction certificate."""
+    ck = ("voxels", voxel)
+    if ck in p.cache:
+        return p.cache[ck]
+    half = voxel * math.sqrt(3) / 2
+    lo = np.floor((p.lo - half) / voxel).astype(int)
+    hi = np.floor((p.hi + half) / voxel).astype(int)
+    ix = np.stack(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij"), -1).reshape(-1, 3)
+    c = (ix + 0.5) * voxel
+    if p.kind in ("capsule", "sphere"):
+        a, b = p.points[0], p.points[-1]
+        d = b - a
+        dd = float(d @ d)
+        t = np.zeros(len(c)) if dd == 0 else np.clip((c - a) @ d / dd, 0, 1)
+        keep = np.linalg.norm(c - (a + np.outer(t, d)), axis=1) <= p.radius + half
+    else:
+        u = c - p.points.mean(axis=0)
+        n = np.linalg.norm(u, axis=1, keepdims=True)
+        u = np.divide(u, n, out=np.zeros_like(u), where=n > 0)
+        lb = np.einsum("ij,ij->i", u, c) - (u @ p.points.T).max(axis=1)   # certified gap along u
+        keep = lb <= p.radius + half
+    k = _key(ix[keep])
+    p.cache[ck] = k
+    return k
+
+
+def region_voxels(region, voxel):
+    """Voxelisation is a homomorphism from (regions, ∪) to (voxel sets, ∪):
+    the cover of a union is the union of the (cached) covers of its pieces."""
+    if region.is_empty():
+        return np.zeros(0, np.int64)
+    return np.unique(np.concatenate([piece_voxels(p, voxel) for p in region.pieces]))
+
+
+def volume_estimate(region, voxel=0.05):
+    """Volume of the voxel cover (m^3): an over-estimate used to compare sizes."""
+    return float(region_voxels(region, voxel).size) * voxel ** 3
