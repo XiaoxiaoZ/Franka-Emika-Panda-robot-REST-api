@@ -21,6 +21,7 @@ import urllib.request
 import numpy as np
 
 from . import region as rg
+from .frames import Mount
 from .sweep import Path, Sweeper
 
 OBSTACLE_NS = "cell.others"
@@ -118,9 +119,11 @@ class HttpArm:
         self.stats["pushes"] += 1
 
     def show_obstacles(self, region_cell, mount):
-        """Make the arm's own scene contain (a cover of) `region_cell`."""
-        R, t = np.asarray(mount[0], float), np.asarray(mount[1], float)
-        self.push_obstacles(region_cell.transformed(R.T, -R.T @ t))   # cell frame -> arm base
+        """Make the arm's own scene contain (a cover of) `region_cell`.
+        `mount`: the cell's current belief of this arm's placement (a Mount,
+        an (R, t) or a callable returning either)."""
+        m = Mount.of(mount() if callable(mount) else mount)
+        self.push_obstacles(region_cell.transformed(*m.inverse_nominal()))   # cell frame -> arm base
 
     def planner(self, mount, planning_time=3.0):
         def plan(q0, q1, obstacles):

@@ -30,6 +30,7 @@ import math
 import numpy as np
 
 from . import region as rg
+from .frames import Mount
 
 _ATOL = 1e-9
 
@@ -121,13 +122,14 @@ class Sweeper:
     """Sound sweeps for one arm, in the cell frame.
 
     geometry(q) -> Region in the arm's base frame (contract law L1), or
-    geometry_batch([q...]) -> [Region...] for remote arms; mount = (R, t)
-    places the base in the cell.
+    geometry_batch([q...]) -> [Region...] for remote arms; mount (a
+    frames.Mount, or a legacy (R, t)) places the base in the cell, with its
+    calibration uncertainty.
 
     lipschitz: a scalar L (|dx| <= L·|dq|_inf) or per-joint r_j
     (|dx| <= Σ r_j·|dq_j|), from the arm's declared contract (law L7);
-    tracking_eps (m) covers execution error; mount_error_m covers the
-    calibration of the mount.
+    tracking_eps (m) covers execution error; mount_error_m (legacy) adds a
+    translation bound to a (R, t) mount.
 
     Sampling: consecutive samples are spaced so that the interpolation
     inflation (half the Lipschitz bound of one step) is at most
@@ -145,8 +147,16 @@ class Sweeper:
             raise ValueError("need geometry or geometry_batch")
         self.geometry, self.geometry_batch = geometry, geometry_batch
         self.L, self.eps, self.h, self.max_inflation = L, tracking_eps, h, max_inflation
-        self.R, self.t = np.asarray(mount[0], float), np.asarray(mount[1], float)
-        self.mount_error = mount_error_m
+        self.mount = Mount.of(mount)
+        if mount_error_m:
+            self.mount = Mount(self.mount.R, self.mount.t, self.mount.e_t + mount_error_m, self.mount.e_r)
+
+    def with_mount(self, mount):
+        """Same arm and constants, another placement (e.g. a refined calibration)."""
+        s = Sweeper.__new__(Sweeper)
+        s.__dict__.update(self.__dict__)
+        s.mount = Mount.of(mount)
+        return s
 
     def _travel(self, dq):
         """Bound on point travel for a joint step dq."""
@@ -158,7 +168,7 @@ class Sweeper:
             out = self.geometry_batch(Q) if len(Q) else []
         else:
             out = [self.geometry(q) for q in Q]
-        return [g.transformed(self.R, self.t) for g in out]
+        return [self.mount.transport(g) for g in out]
 
     def _samples(self, q0, q1):
         if self.max_inflation is not None:
@@ -170,7 +180,7 @@ class Sweeper:
 
     def point(self, q):
         """Every configuration within the tracking error of q."""
-        return self._geoms([np.asarray(q, float)])[0].inflate(self.eps + self.mount_error)
+        return self._geoms([np.asarray(q, float)])[0].inflate(self.eps)
 
     def segment(self, q0, q1):
         return self(Path([q0, q1])).segments[0]
@@ -183,7 +193,7 @@ class Sweeper:
             plan.append((len(Q) - 1, len(qs), infl))        # samples overlap at the joints
             Q.extend(qs[1:])
         G = self._geoms(Q)
-        base = self.eps + self.mount_error
+        base = self.eps
         segs = [rg.join_all(G[k:k + n]).inflate(infl + base) for k, n, infl in plan]
         return Swept(G[0].inflate(base), segs)
 

@@ -28,6 +28,8 @@ from cell import region as rg                                    # noqa: E402
 from cell.algebra import MetricDomain                            # noqa: E402
 from cell.arm_client import HttpArm                              # noqa: E402
 from cell.coordinator import Arm, Cell                           # noqa: E402
+from cell.algebra import LawViolation                           # noqa: E402
+from cell.frames import Mount, calibrate_from_points, rot_z      # noqa: E402
 from cell.sweep import Path                                      # noqa: E402
 
 HOME = [0, -1.0, 0, -2.6, 0, 1.7, 0.785]       # compact (x <= 0.34 m); joint2 within the planning limit +-1.0
@@ -113,7 +115,17 @@ def main():
     ap.add_argument("--max-inflation", type=float, default=0.02)
     ap.add_argument("--speed", type=float, default=0.5)
     ap.add_argument("--max-minutes", type=float, default=20)
+    ap.add_argument("--b-belief", default="0,0,0",
+                    help="cell's belief of B's base minus the truth: dx,dy (m), dyaw (deg)")
+    ap.add_argument("--b-uncert", default="0,0", help="declared bound for B: e_t (m), e_r (deg)")
+    ap.add_argument("--calibrate-after", type=int, default=-1,
+                    help="after this many finished requests, calibrate B from observations of its hand")
+    ap.add_argument("--obs-sigma", type=float, default=0.002, help="observation noise (m)")
+    ap.add_argument("--calib-poses", type=int, default=4,
+                    help="B first visits this many spread poses near its home (a calibration routine)")
+    ap.add_argument("--label", default=None)
     args = ap.parse_args()
+    rng = np.random.default_rng(7)
     if 0.02 * math.sqrt(3) >= args.delta:
         sys.exit("delta must exceed the obstacle voxel diagonal (0.035 m)")
 
@@ -124,9 +136,21 @@ def main():
         print(f"{n}: home, contract {a.contract['contract_version']}, "
               f"L = {[round(x, 2) for x in a.lipschitz]} m/rad, fidelity {args.fidelity}")
 
+    # The cell frame is A's base (A's mount is exact); only B's placement is
+    # believed, with a declared bound. MOUNTS holds the truth (monitor only).
+    dx, dy, dyaw = [float(v) for v in args.b_belief.split(",")]
+    e_t, e_r = [float(v) for v in args.b_uncert.split(",")]
+    RB, tB = MOUNTS["B"]
+    belief = {"A": Mount.exact(*MOUNTS["A"]),
+              "B": Mount(rot_z(math.radians(dyaw)) @ RB, tB + [dx, dy, 0], e_t, math.radians(e_r))}
+    if not belief["B"].contains_transform(RB, tB):
+        print("WARNING: the declared bound does NOT contain the true placement")
+    print("belief B:", belief["B"])
     D = MetricDomain(args.delta)
-    cell = Cell(D, [Arm(n, HOME, a.sweeper(MOUNTS[n], max_inflation=args.max_inflation), a.planner(MOUNTS[n]))
+    cell = Cell(D, [Arm(n, HOME, a.sweeper(belief[n], max_inflation=args.max_inflation),
+                        a.planner(lambda n=n: belief[n]))
                     for n, a in arms.items()])
+    calibrations, refusals, seen_B, tried_at = [], [], [], -1
 
     # tasks: both arms reach into the shared middle -- the first goal is the SAME
     # spot for both (a contest), then different middle and side goals.
@@ -145,6 +169,15 @@ def main():
                 tasks[n].append(q)
         tasks[n].append(np.array(HOME))
         print(f"{n}: {len(tasks[n])} tasks")
+    # calibration routine for B (same in every run, so runs are comparable):
+    # a few spread poses near home, reserved like any other request
+    crng = np.random.default_rng(11)
+    cal = []
+    while len(cal) < args.calib_poses:
+        q = np.array(HOME) + crng.uniform(-0.6, 0.6, 7) * [1, 0.5, 1, 0.5, 1, 0.5, 0]
+        if abs(q[1]) <= 0.98 and arms["B"]._post("/plan/check_state", {"joints": q.tolist()}).get("valid"):
+            cal.append(q)
+    tasks["B"] = cal + tasks["B"]
 
     mon = Monitor(arms, args.delta)
     mon.start()
@@ -162,9 +195,11 @@ def main():
                     open_req[n] = cell.request(n, tasks[n].pop(0))
                     reqs.append(open_req[n])
             for m in cell.tick():
+                if m.arm == "B":
+                    seen_B.extend(m.path.waypoints.tolist())       # configurations A's camera saw
                 # the arm checks the path against its own scene: show it what the
                 # others hold NOW (the grant guarantees separation from it)
-                arms[m.arm].show_obstacles(cell.res.others(m.arm), MOUNTS[m.arm])
+                arms[m.arm].show_obstacles(cell.res.others(m.arm), belief[m.arm])
                 pid = arms[m.arm].start(m.path, velocity_scaling=args.speed)
                 running[m.arm] = (pid, m)
                 print(f"[{time.time() - t0:6.1f}s] {m.arm} start {m.kind:7s} "
@@ -183,6 +218,30 @@ def main():
                     print(f"[{now - t0:6.1f}s] {n} arrived ({m.kind})")
             if mon.error:
                 raise RuntimeError(mon.error)
+            ndone = sum(r.status == "done" for r in reqs)
+            if 0 <= args.calibrate_after <= ndone and ndone > tried_at and len(seen_B) >= 6:
+                # Simulated observation: A's wrist camera sees B's hand at the
+                # configurations B has passed through -> points in A's base = the
+                # cell frame, with noise. No extra motion is needed.
+                tried_at = ndone
+                Q = np.array(seen_B)
+                Q = Q[np.linspace(0, len(Q) - 1, min(len(Q), 40)).astype(int)]
+                r = arms["B"]._post("/robot/geometry/poses", {"joints": Q.tolist()})
+                hi = r["links"].index("panda_hand")
+                P_B = np.array([np.array(P[hi]).reshape(4, 4)[:3, 3] for P in r["poses"]])
+                P_cell = P_B @ RB.T + tB + rng.normal(0, args.obs_sigma, P_B.shape)
+                new, res = calibrate_from_points(P_B, P_cell, args.obs_sigma)
+                info = {"at_s": round(time.time() - t0, 1), "points": len(P_B), "mount": repr(new),
+                        "true_error_mm": round(float(np.linalg.norm(new.t - tB)) * 1000, 2),
+                        "bound_contains_truth": bool(new.contains_transform(RB, tB))}
+                try:
+                    belief["B"] = cell.refine_mount("B", new)   # meet with what the cell knew
+                except LawViolation:
+                    refusals.append(info)
+                    print(f"[{time.time() - t0:6.1f}s] calibration refused (contradicts the current bound): {new}")
+                    continue
+                calibrations.append({**info, "belief": repr(belief["B"])})
+                print(f"[{time.time() - t0:6.1f}s] calibration from {len(P_B)} observations: {new} -> {belief['B']}")
             if not any(tasks.values()) and cell.idle() and not running:
                 break
             time.sleep(0.05)
@@ -199,6 +258,8 @@ def main():
 
     elapsed = time.time() - t0
     summary = {
+        "label": args.label, "b_belief": args.b_belief, "b_uncert": args.b_uncert, "calibrations": calibrations,
+        "calibration_refusals": refusals,
         "fidelity": args.fidelity, "delta_m": args.delta, "elapsed_s": round(elapsed, 1),
         "requests": {r.id: (r.arm, r.status) for r in reqs},
         "done": sum(r.status == "done" for r in reqs), "infeasible": sum(r.status == "infeasible" for r in reqs),
@@ -209,7 +270,7 @@ def main():
         "arm_stats": {n: a.stats for n, a in arms.items()},
     }
     print(json.dumps(summary, indent=1))
-    out = os.path.join(os.environ.get("SIM_DIR", "/tmp/franka_sim"), f"cell_run_{args.fidelity}.json")
+    out = os.path.join(os.environ.get("SIM_DIR", "/tmp/franka_sim"), f"cell_run_{args.label or args.fidelity}.json")
     with open(out, "w") as f:
         json.dump({**summary, "events": [list(map(str, e)) for e in cell.events],
                    "distance_trace": mon.samples}, f)

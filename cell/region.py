@@ -154,6 +154,27 @@ def piece_distance_bounds(a, b, need=None):
     return max(lb - rr - _EPS, 0.0), max(ub - rr, 0.0)
 
 
+def piece_within(a, b):
+    """True only if piece a ⊆ piece b provably. b is convex, so it suffices
+    that the ball of radius r_a around every core point of a lies in b:
+    dist(x, core b) + r_a <= r_b, using an upper bound of the distance."""
+    if a.radius > b.radius + _EPS:
+        return False
+    if b.kind in ("sphere", "capsule"):
+        p0, p1 = b.points[0], b.points[-1]
+        d = p1 - p0
+        dd = float(d @ d)
+        X = a.points
+        t = np.zeros(len(X)) if dd == 0 else np.clip((X - p0) @ d / dd, 0, 1)
+        dist = np.linalg.norm(X - (p0 + np.outer(t, d)), axis=1)
+        return bool(np.all(dist + a.radius <= b.radius + _EPS))
+    for x in a.points:
+        _, ub = core_distance_bounds(x[None, :], b.points, stop_ub=b.radius - a.radius)
+        if ub + a.radius > b.radius + _EPS:
+            return False
+    return True
+
+
 def _aabb_gap(a, b):
     """Euclidean distance between the two axis-aligned boxes: a cheap, sound
     lower bound on the piece distance."""

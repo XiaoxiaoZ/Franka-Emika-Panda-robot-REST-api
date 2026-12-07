@@ -39,6 +39,7 @@ import itertools
 import numpy as np
 
 from .algebra import Conflict, LawViolation, Reservations, join_all
+from .frames import Belief
 from .sweep import Tether
 
 ENV = "env"
@@ -98,6 +99,7 @@ class Cell:
         self.busy = {}                                   # arm -> Motion
         self.local = {n: collections.deque() for n in self.arms}
         self.queue = []                                  # waiting, ticket order
+        self.deferred = []                               # infeasible w.r.t. the current knowledge
         self._tickets = itertools.count(1)
         self.events = []                                 # (kind, details) for logs/tests
 
@@ -154,6 +156,54 @@ class Cell:
             self.events.append(("done", arm, m.request.id))
             if self.tighten:
                 self._tighten(arm)
+
+    def refine_mount(self, name, measured):
+        """Combine a new calibration of `name`'s placement with what the cell
+        already knows, live. The truth lies in both bounds, so the belief
+        becomes their meet (frames.Belief). Two ways to use it:
+
+          tightest  every piece from the bound that grows it least: smallest,
+                    sound, but maybe not inside the old regions -> installed
+                    only if compatible (checked like a grant);
+          monotone  otherwise: a later bound only where provably inside, a
+                    pure shrink -> by lemma 1 no check (shrunk() raises
+                    LawViolation if that were ever false).
+
+        Bounds that contradict each other mean one of them is false: refused
+        with LawViolation. Returns the installed belief."""
+        arm = self.arms[name]
+        met = Belief.of(arm.sweeper.mount).meet(measured)
+        if met is None:
+            raise LawViolation(f"calibration of {name} contradicts its previous bound: "
+                               f"{arm.sweeper.mount} vs {measured}")
+        for tight in (True, False):
+            belief = met.with_mode(tight)
+            sw = arm.sweeper.with_mount(belief)
+            tether = Tether(self.tethers[name].path, sw(self.tethers[name].path))
+            try:
+                res = self.res.with_region(name, tether.region()) if tight \
+                    else self.res.shrunk(name, tether.region())
+            except Conflict:
+                continue
+            break
+        arm.sweeper, self.res, self.tethers[name] = sw, res, tether
+        self.home_regions[name] = sw.point(arm.home)
+        m = self.busy.get(name)
+        if m is not None and m.kind == "retract":
+            m.tether = Tether(m.tether.path, sw(m.tether.path))
+        for r in self.queue:
+            if r.arm == name and r.claim:
+                r.claim = (r.claim[0], sw(r.claim[0]))
+        self.events.append(("refine", name, "tightest" if belief.tight else "monotone",
+                            round(belief.best.e_t, 4), round(belief.best.e_r, 5)))
+        # Feasibility is monotone in knowledge: smaller regions can only make
+        # more requests plannable, so give the deferred ones another chance.
+        for r in self.deferred:
+            r.status, r.claim, r.tried = "pending", None, None
+            self.local[r.arm].append(r)
+            self.events.append(("retry", r.arm, r.id))
+        self.deferred = []
+        return belief
 
     # ---- rules ----------------------------------------------------------------------
 
@@ -220,6 +270,7 @@ class Cell:
                 return True
         req.status = "infeasible"                        # not reachable even with everyone home
         self.queue.remove(req)
+        self.deferred.append(req)
         self.events.append(("infeasible", n, req.id))
         return False
 
