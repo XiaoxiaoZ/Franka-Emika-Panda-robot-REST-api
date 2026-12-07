@@ -131,6 +131,7 @@ def check_L2_L4(arm, rng):
     out = []
     if not arm.contract.get("execute_enabled"):
         return [_result("L2", "not_tested", msg="execute disabled"), _result("L4", "not_tested", msg="execute disabled")]
+    _idle(arm)
     q0 = arm.joints()
     # a small out-and-back path with a kink, validated by the arm
     for _ in range(20):
@@ -169,11 +170,111 @@ def check_L2_L4(arm, rng):
     return out
 
 
-def check_L5_L6(arm):
-    r = arm._post("/lease", {"duration_s": 1})
-    has = r.get("_status") not in (404, 405)
-    return [_result("L5", "not_implemented" if not has else "not_tested"),
-            _result("L6", "not_implemented" if not has else "not_tested")]
+def _small_plan(arm, rng, scale=0.25, waypoints=3):
+    q0 = arm.joints()
+    for _ in range(20):
+        pts = [q0] + [q0 + rng.uniform(-scale, scale, 7) * [1, .5, 1, .5, 1, .5, 1] for _ in range(waypoints - 1)]
+        r = arm._post("/plan/from_path", {"points": [p.tolist() for p in pts]})
+        if r.get("valid"):
+            return Path(pts), r["plan_id"]
+    return None, None
+
+
+def _idle(arm, timeout=60):
+    """Wait until no execution is running (test isolation)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout and arm.execution().get("state") == "running":
+        time.sleep(0.05)
+
+
+def _go(arm, q, vs=0.5):
+    r = arm._post("/plan/from_path", {"points": [arm.joints().tolist(), list(map(float, q))]})
+    if r.get("valid"):
+        _wait(arm, arm._post(f"/plan/{r['plan_id']}/execute", {"velocity_scaling": vs}).get("plan_id"))
+
+
+def check_L5(url, rng):
+    """While A holds the lease: B's motion requests and lease requests are
+    refused, B's stop is not; A's motion works; after release B can lease."""
+    a, b = HttpArm(url), HttpArm(url)
+    if not a.contract.get("lease", {}).get("supported"):
+        return _result("L5", "not_implemented")
+    if not a.contract.get("execute_enabled"):
+        return _result("L5", "not_tested", msg="execute disabled")
+    ev = {}
+    _idle(a)
+    q0 = a.joints()
+    try:
+        a.acquire_lease(duration_s=30, watchdog_s=1.0, holder="conformance-A")
+        path, pid = _small_plan(b, rng, scale=0.1, waypoints=2)
+        xb = b._post(f"/plan/{pid}/execute", {})
+        ev["other_execute_refused"] = xb.get("_status") == 409
+        if xb.get("executing"):                      # wrongly let through: let it finish, go back
+            _wait(a, pid)
+            _go(a, q0)
+            path, pid = _small_plan(a, rng, scale=0.1, waypoints=2)
+        ev["other_lease_refused"] = b._post("/lease", {"duration_s": 5}).get("_status") == 409
+        ev["other_stop_allowed"] = b._get("/control/stop").get("_status", 200) < 300
+        x = a._post(f"/plan/{pid}/execute", {"velocity_scaling": 0.5})
+        ev["holder_execute_ok"] = bool(x.get("executing"))
+        if x.get("executing"):
+            _wait(a, pid)
+            _go(a, path.waypoints[0])
+        a.release_lease()
+        r = b._post("/lease", {"duration_s": 5})
+        ev["lease_after_release"] = "token" in r
+        if "token" in r:
+            b.lease_token = r["token"]
+            b.release_lease()
+    finally:
+        a.release_lease()
+    return _result("L5", all(ev.values()), **ev)
+
+
+def check_L6(url, rng, watchdog_s=0.5, stop_margin_s=0.6):
+    """Stop heartbeating in the middle of a slow motion: the arm must stop
+    by itself within watchdog_s (+ a stopping margin) and revoke the lease."""
+    a = HttpArm(url)
+    if not a.contract.get("lease", {}).get("supported"):
+        return _result("L6", "not_implemented")
+    if not a.contract.get("execute_enabled"):
+        return _result("L6", "not_tested", msg="execute disabled")
+    _idle(a)
+    q0 = a.joints()
+    try:
+        a.acquire_lease(duration_s=30, watchdog_s=watchdog_s, holder="conformance-L6")
+        path, pid = _small_plan(a, rng, scale=0.6, waypoints=3)
+        if pid is None:
+            return _result("L6", "error", msg="no valid test path")
+        x = a._post(f"/plan/{pid}/execute", {"velocity_scaling": 0.05})
+        if not x.get("executing"):
+            return _result("L6", "error", msg=f"test motion not accepted: {x}")
+        time.sleep(0.8)
+        a.stop_heartbeat()
+        t_last = time.time()
+        prev, still_since, t_stop = a.joints(), None, None
+        while time.time() - t_last < 10:
+            time.sleep(0.03)
+            q = a.joints()
+            if np.max(np.abs(q - prev)) < 1e-5:
+                still_since = still_since or time.time()
+                if time.time() - still_since > 0.3:
+                    t_stop = still_since
+                    break
+            else:
+                still_since = None
+            prev = q
+        e = a.execution()
+        reached_end = bool(np.max(np.abs(a.joints() - path.waypoints[-1])) < 1e-3)
+        revoked = a._post(f"/lease/{a.lease_token}/heartbeat", {}).get("_status") == 404
+        latency = None if t_stop is None else t_stop - t_last
+        ok = (latency is not None and latency <= watchdog_s + stop_margin_s and not reached_end and revoked)
+        return _result("L6", ok, stop_latency_s=None if latency is None else round(latency, 3),
+                       watchdog_s=watchdog_s, reached_end=reached_end, lease_revoked=revoked,
+                       execution=e.get("state"), error=e.get("error"))
+    finally:
+        a.lease_token = None
+        _go(a, q0)
 
 
 def run(url, fidelity="capsule", seed=0, move=True):
@@ -183,5 +284,6 @@ def run(url, fidelity="capsule", seed=0, move=True):
     res = [check_L1(arm, rng), check_L7(arm, rng)]
     if move:
         res += check_L2_L4(arm, rng)
-    res += check_L5_L6(arm)
+    if move:
+        res += [check_L5(url, rng), check_L6(url, rng)]
     return {"url": url, "fidelity": fidelity, "contract": arm.contract.get("contract_version"), "results": res}

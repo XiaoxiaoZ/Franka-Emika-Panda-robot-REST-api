@@ -125,6 +125,7 @@ def main():
                     help="B first visits this many spread poses near its home (a calibration routine)")
     ap.add_argument("--contract", type=int, default=1, help="contract tethers with straight shortcuts")
     ap.add_argument("--parallel", type=int, default=1, help="speculative parallel planning")
+    ap.add_argument("--lease", type=int, default=1, help="hold both arms' motion leases (watchdog 0.5 s)")
     ap.add_argument("--label", default=None)
     args = ap.parse_args()
     rng = np.random.default_rng(7)
@@ -182,6 +183,9 @@ def main():
             cal.append(q)
     tasks["B"] = cal + tasks["B"]
 
+    if args.lease:
+        for n, a in arms.items():
+            a.acquire_lease(duration_s=120, watchdog_s=0.5, holder=f"cell:{n}")
     mon = Monitor(arms, args.delta)
     mon.start()
     t0 = time.time()
@@ -235,6 +239,9 @@ def main():
                     print(f"[{now - t0:6.1f}s] {n} arrived ({m.kind})")
             if mon.error:
                 raise RuntimeError(mon.error)
+            lost = [n for n, a in arms.items() if a.lease_lost]
+            if lost:
+                raise RuntimeError(f"lost the motion lease of {lost} (watchdog?)")
             ndone = sum(r.status == "done" for r in reqs)
             if 0 <= args.calibrate_after <= ndone and ndone > tried_at and len(seen_B) >= 6:
                 # Simulated observation: A's wrist camera sees B's hand at the
@@ -266,6 +273,8 @@ def main():
             raise RuntimeError("time limit")
     finally:
         cell.close()
+        for a in arms.values():
+            a.release_lease()
         mon.stop_flag = True
         mon.join(2)
         for n in running:                                                # leave nothing moving

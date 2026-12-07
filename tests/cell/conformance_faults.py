@@ -11,7 +11,8 @@ from cell import conformance                                      # noqa: E402
 from faulty_arm import MODES, FaultyArm                           # noqa: E402
 
 UP = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:5100"
-EXPECT = {"honest": None, "shrunk": "L1", "lying_constants": "L7", "sloppy": "L2", "ignores_start": "L4"}
+EXPECT = {"honest": None, "shrunk": "L1", "lying_constants": "L7", "sloppy": "L2", "ignores_start": "L4",
+          "lease_bypass": "L5", "keepalive": "L6"}
 rows = {}
 rep = conformance.run(UP, seed=1)
 rows["honest"] = {r["law"]: r["status"] for r in rep["results"]}

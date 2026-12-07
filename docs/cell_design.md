@@ -284,8 +284,8 @@ tests/
 | `GET /robot/contract` | 声明 `lipschitz_m_per_rad`、`tracking_error_rad`、`stop_time_s`、`watchdog_s`、契约版本 | L7 |
 | `POST /plan/<id>/execute {lease, expect_start, expect_scene_version}` | 只执行指定计划 | L2、L4 |
 | `GET /plan/<id>/progress` 或推送流 | 进度、跟踪误差、事件 | 监控 |
-| `POST /lease`、`DELETE /lease/<token>` | 租约 | L5 |
-| 心跳 `POST /lease/<token>/heartbeat` | 看门狗 | L6 |
+| `POST /lease`、`DELETE /lease/<token>` | 租约（已实现，可选启用） | L5 |
+| 心跳 `POST /lease/<token>/heartbeat` | 看门狗（已实现） | L6 |
 | `GET /joints/stream` | ≥ 50 Hz 状态推送 | 监控、分段释放 |
 
 **注意**：`execute`、租约、看门狗会让机械臂按组合层的计划真的动起来，需要重新决定 S3（操作员使能）的问题。
@@ -404,3 +404,13 @@ tests/
 **测试顺带发现了我们自己臂的两个问题，已修复**：
 1. **L1 违约**：`/scene/padding` 加了 padding 后，MoveIt 用更大的几何做碰撞检查，但导出的模型没有算进去。设 2 cm padding 后 L1 不通过；修复后，模型把各 link 当前的 padding 加到块半径上，并计入模型 hash，L1 通过。
 2. 不存在的路由返回 500 而不是 404（全局异常处理器把 Werkzeug 的 HTTP 异常也包成了 500）。
+
+**2026-12-07，租约与看门狗（L5、L6）**
+
+- **臂侧**（`python/cell_arm_api.py`）：`POST /lease {duration_s, watchdog_s, holder}` 返回 token。持有期间，所有运动请求（除 `/control/stop` 之外的 `/control/*`，以及 `/plan/<id>/execute`）都必须带 `X-Lease-Token` 请求头，否则返回 409 `leased`；`/control/stop` 任何人随时可调。超过 `watchdog_s` 没收到心跳，或者租约到期，服务器就停下运动并撤销租约。**可选启用**：没有人申请租约时，行为和以前完全一样，网页、pipeFit、脚本都不受影响。
+- **组合层**（`HttpArm.acquire_lease`）：后台线程每 `watchdog_s/4` 发一次心跳。驱动开始时对两台臂都申请租约（看门狗 0.5 s），心跳失败就停止。
+- **一致性测试**：
+  - L5：持有期间他人的运动和租约请求都被拒绝、他人的 stop 不被拒绝、持有者能正常运动、释放后他人可以申请；
+  - L6：慢速运动途中停发心跳，机械臂必须在 `watchdog_s` 加一个停止余量之内自己停下，没走到终点，租约被撤销。
+- **再加两个违约代理**：`lease_bypass`（给没带 token 的请求自动补上）被 L5 抓到；`keepalive`（代理替客户端发心跳）被 L6 抓到。**6 个违约全部被恰好对应的那条定律抓到**，正常的臂六条全部通过。
+- **组合层崩溃演示**：两台臂都在执行时，对组合层进程 `kill -9`。两台臂都在 **0.49 s** 后自己停下，原因是"看门狗：0.51 s 没有心跳"，租约被撤销。实测 L6 的停止延迟是 0.58 s（看门狗 0.5 s）。

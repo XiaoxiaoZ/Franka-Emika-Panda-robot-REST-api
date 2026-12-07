@@ -16,6 +16,17 @@ FRANKA_ALLOW_EXECUTE=1 -- intended for simulation; the operator-enable
 safety rule S3 is still open, so the real robot keeps this off):
     POST /plan/<plan_id>/execute         {velocity_scaling?, start_tolerance_rad?}
     GET  /plan/execution                 {state: idle|running|succeeded|failed, ...}
+
+Lease and watchdog (laws L5, L6) -- opt-in: without a lease nothing changes.
+    POST   /lease                        {duration_s, watchdog_s, holder} -> {token, ...}
+    POST   /lease/<token>/heartbeat      {duration_s?}  keeps the lease (and the watchdog) alive
+    DELETE /lease/<token>
+    GET    /lease                        who holds it, for how long (no token)
+While a lease is held, every motion request (/control/* except /control/stop,
+/plan/<id>/execute) must carry the header X-Lease-Token, else 409 leased.
+/control/stop is always allowed. If the holder misses heartbeats for longer
+than watchdog_s, or the lease runs out, the server stops any motion and
+revokes the lease.
 """
 import os
 import threading
@@ -39,10 +50,127 @@ _lock = None
 _exec = {"state": "idle", "plan_id": None, "error": None, "started": None, "finished": None}
 _exec_lock = threading.Lock()
 
+LEASE_MAX_S = 300.0
+WATCHDOG_RANGE_S = (0.2, 5.0)
+_lease = {"token": None, "holder": None, "expires": 0.0, "watchdog_s": None, "beat": 0.0}
+_lease_lock = threading.Lock()
+_watchdog_log = []                   # recent watchdog / expiry stops (for diagnosis)
+
 
 def init(robot, geometry, motion_lock):
     global _geo, _robot, _lock
     _geo, _robot, _lock = geometry, robot, motion_lock
+    threading.Thread(target=_watchdog_loop, daemon=True, name="lease-watchdog").start()
+
+
+# ---- lease + watchdog ------------------------------------------------------------
+
+def _active():
+    return _lease["token"] is not None and time.time() < _lease["expires"]
+
+
+def _is_motion(path):
+    if path.startswith("/control/") and path != "/control/stop":
+        return request.args.get("dry_run", "0") in ("0", "false", "")
+    return path.startswith("/plan/") and path.endswith("/execute")
+
+
+@bp.before_app_request
+def _lease_gate():
+    if not _is_motion(request.path):
+        return None
+    with _lease_lock:
+        if _active() and request.headers.get("X-Lease-Token") != _lease["token"]:
+            return jsonify({"error": "leased", "holder": _lease["holder"],
+                            "expires_in_s": round(_lease["expires"] - time.time(), 2),
+                            "msg": "another client holds the motion lease (send X-Lease-Token)"}), 409
+    return None
+
+
+def _stop_motion(reason):
+    try:
+        _robot.move_group.stop()
+    except Exception:
+        pass
+    with _exec_lock:
+        if _exec["state"] == "running":
+            _exec["error"] = f"stopped: {reason}"
+    _watchdog_log.append({"t": time.time(), "reason": reason})
+    del _watchdog_log[:-20]
+
+
+def _watchdog_loop():
+    while True:
+        time.sleep(0.02)
+        reason = None
+        with _lease_lock:
+            if _lease["token"] is None:
+                continue
+            now = time.time()
+            if now >= _lease["expires"]:
+                reason = "lease expired"
+            elif _lease["watchdog_s"] and now - _lease["beat"] > _lease["watchdog_s"]:
+                reason = f"watchdog: no heartbeat for {now - _lease['beat']:.2f} s"
+            if reason:
+                _lease.update(token=None, holder=None, expires=0.0, watchdog_s=None)
+        if reason:
+            _stop_motion(reason)
+
+
+@bp.route("/lease", methods=["GET"])
+def lease_status():
+    with _lease_lock:
+        a = _active()
+        return jsonify({"held": a, "holder": _lease["holder"] if a else None,
+                        "expires_in_s": round(_lease["expires"] - time.time(), 2) if a else None,
+                        "watchdog_s": _lease["watchdog_s"] if a else None,
+                        "recent_stops": _watchdog_log[-5:]}), 200
+
+
+@bp.route("/lease", methods=["POST"])
+def lease_acquire():
+    d = plan_api._body()
+    try:
+        dur = float(d.get("duration_s", 30))
+        wd = d.get("watchdog_s")
+        wd = None if wd is None else float(wd)
+    except (TypeError, ValueError):
+        raise SceneError(400, "bad_request", "duration_s / watchdog_s must be numbers")
+    if not (0 < dur <= LEASE_MAX_S):
+        raise SceneError(400, "bad_request", f"duration_s must be in (0, {LEASE_MAX_S}]")
+    if wd is not None and not (WATCHDOG_RANGE_S[0] <= wd <= WATCHDOG_RANGE_S[1]):
+        raise SceneError(400, "bad_request", f"watchdog_s must be in {list(WATCHDOG_RANGE_S)}")
+    import secrets
+    with _lease_lock:
+        if _active():
+            return jsonify({"error": "leased", "holder": _lease["holder"],
+                            "expires_in_s": round(_lease["expires"] - time.time(), 2)}), 409
+        now = time.time()
+        _lease.update(token=secrets.token_hex(16), holder=str(d.get("holder", "?"))[:64],
+                      expires=now + dur, watchdog_s=wd, beat=now)
+        return jsonify({"token": _lease["token"], "expires_in_s": dur, "watchdog_s": wd}), 200
+
+
+@bp.route("/lease/<token>/heartbeat", methods=["POST"])
+def lease_heartbeat(token):
+    d = plan_api._body()
+    with _lease_lock:
+        if not _active() or token != _lease["token"]:
+            raise SceneError(404, "no_lease", "lease unknown, expired or revoked (watchdog)")
+        now = time.time()
+        _lease["beat"] = now
+        if d.get("duration_s") is not None:
+            _lease["expires"] = now + min(float(d["duration_s"]), LEASE_MAX_S)
+        return jsonify({"expires_in_s": round(_lease["expires"] - now, 2)}), 200
+
+
+@bp.route("/lease/<token>", methods=["DELETE"])
+def lease_release(token):
+    with _lease_lock:
+        if token != _lease["token"]:
+            raise SceneError(404, "no_lease", "not the current lease")
+        _lease.update(token=None, holder=None, expires=0.0, watchdog_s=None)
+    return jsonify({"released": True}), 200
 
 
 @bp.errorhandler(SceneError)
@@ -71,6 +199,8 @@ def contract():
         "tracking_error_rad": TRACKING_ERROR_RAD,
         "model_hash": cap["model_hash"],
         "execute_enabled": EXECUTE_ENABLED,
+        "lease": {"supported": True, "max_duration_s": LEASE_MAX_S, "watchdog_s_range": list(WATCHDOG_RANGE_S),
+                  "header": "X-Lease-Token"},
     }), 200
 
 
@@ -171,7 +301,8 @@ def execute(plan_id):
             traj = _trajectory(rec["points"], vs, acc)
             ok = True if traj is None else bool(_robot.move_group.execute(traj, wait=True))
             if not ok:
-                err = "execution failed"
+                with _exec_lock:
+                    err = _exec.get("error") or "execution failed"
         except Exception as e:                       # report, never crash the server
             err = f"{type(e).__name__}: {e}"
         finally:

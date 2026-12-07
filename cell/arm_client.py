@@ -15,6 +15,8 @@ Everything the coordinator needs from an arm, built only from that API:
 import hashlib
 import json
 import math
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -34,6 +36,7 @@ class ArmError(Exception):
 class HttpArm:
     def __init__(self, url, fidelity="capsule", timeout=60):
         self.url, self.fidelity, self.timeout = url.rstrip("/"), fidelity, timeout
+        self.lease_token, self.lease_lost, self._hb_stop = None, None, None
         self.contract = self._get("/robot/contract")
         self._load_model()
         self._last_obstacles = None
@@ -42,8 +45,10 @@ class HttpArm:
     # ---- transport
     def _req(self, method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.url + path, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if self.lease_token:
+            headers["X-Lease-Token"] = self.lease_token
+        req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return json.load(r)
@@ -58,6 +63,36 @@ class HttpArm:
 
     def _post(self, path, body):
         return self._req("POST", path, body)
+
+    # ---- lease + watchdog (laws L5, L6)
+    def acquire_lease(self, duration_s=60.0, watchdog_s=0.5, holder="cell"):
+        """Hold the arm's motion lease; a background thread heartbeats every
+        watchdog_s/4. If this process stalls or dies, the arm stops itself."""
+        r = self._post("/lease", {"duration_s": duration_s, "watchdog_s": watchdog_s, "holder": holder})
+        if "token" not in r:
+            raise ArmError(f"lease refused: {r}")
+        self.lease_token, self.lease_lost = r["token"], None
+        stop = self._hb_stop = threading.Event()
+
+        def beat():
+            while not stop.wait(watchdog_s / 4):
+                h = self._post(f"/lease/{self.lease_token}/heartbeat", {"duration_s": duration_s})
+                if h.get("_status", 200) >= 300:
+                    self.lease_lost = h
+                    return
+        threading.Thread(target=beat, daemon=True, name=f"lease-{self.url}").start()
+        return r
+
+    def stop_heartbeat(self):
+        """Stop heartbeating but keep the token (tests the watchdog)."""
+        if self._hb_stop:
+            self._hb_stop.set()
+
+    def release_lease(self):
+        self.stop_heartbeat()
+        if self.lease_token:
+            self._req("DELETE", f"/lease/{self.lease_token}")
+        self.lease_token = None
 
     # ---- geometry
     def _load_model(self):
