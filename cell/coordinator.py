@@ -66,6 +66,7 @@ class Request:
         self.arm, self.goal = arm, np.asarray(goal, float)
         self.ticket = None
         self.claim = None             # (Path, Swept) planned against the homes
+        self.tried = None             # what the world looked like at the last failed attempt
         self.status = "pending"       # pending | waiting | moving | done | infeasible
 
     def __repr__(self):
@@ -118,13 +119,14 @@ class Cell:
         """Admit, grant, claim and yield. Returns the motions to start now."""
         started = []
         self._admit()
-        older_claims = self.domain.empty()
+        older_claims, older_sig = self.domain.empty(), ()
         for i, req in enumerate(list(self.queue)):
             if req.arm in self.busy:                     # being yielded right now
                 if req.claim:
                     older_claims = self.domain.join(older_claims, req.claim[1].region())
+                    older_sig += ((req.id, id(req.claim)),)
                 continue
-            m = self._try_grant(req, older_claims, head=(i == 0))
+            m = self._try_grant(req, older_claims, head=(i == 0), older_sig=older_sig)
             if m:
                 started.append(m)
                 continue
@@ -132,6 +134,7 @@ class Cell:
                 continue
             claim_region = req.claim[1].region()
             older_claims = self.domain.join(older_claims, claim_region)
+            older_sig += ((req.id, id(req.claim)),)
             if i == 0:
                 started.extend(self._yield_for(req.arm, claim_region))
         return started
@@ -166,7 +169,7 @@ class Cell:
         n = req.arm
         new = self.tethers[n].extended(path, swept)
         try:
-            self.res = self.res.with_region(n, new.region())
+            self.res = self.res.extended(n, swept.region())     # only the new part is checked
         except Conflict:
             return None
         self.tethers[n] = new
@@ -177,20 +180,31 @@ class Cell:
         self.events.append(("grant", n, req.id, req.ticket))
         return m
 
-    def _try_grant(self, req, older_claims, head):
+    def _try_grant(self, req, older_claims, head, older_sig=()):
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
         if head and req.claim is not None:               # the yields may have cleared the way
             return self._grant(req, *req.claim)
+        # Event-driven: re-plan only if what this request must avoid changed since
+        # its last failed attempt (others' regions, older claims, its own start).
+        seen = (tuple((o, id(r)) for o, r in sorted(self.res._m.items(), key=lambda kv: str(kv[0])) if o != n),
+                older_sig, tuple(here))
+        if req.tried == seen:
+            return None
         obstacles = self.domain.join(self.res.others(n), older_claims)
         path = arm.planner(here, req.goal, obstacles)
         if path is None or not np.allclose(path.start, here, atol=1e-6) \
                 or not np.allclose(path.end, req.goal, atol=1e-6):
+            req.tried = seen
             return None
         swept = arm.sweeper(path)                        # our own sweep, not the planner's word
         if not self.domain.separated(swept.region(), older_claims):
+            req.tried = seen
             return None
-        return self._grant(req, path, swept)
+        m = self._grant(req, path, swept)
+        if m is None:
+            req.tried = seen
+        return m
 
     def _ensure_claim(self, req):
         if req.claim is not None:

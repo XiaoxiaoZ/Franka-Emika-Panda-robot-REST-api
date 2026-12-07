@@ -94,6 +94,25 @@ class TestSeparationAlgebra(unittest.TestCase):
             for o in "bc":
                 self.assertEqual(g[o], f[o])
 
+    def test_extended_equals_with_region_of_join(self):
+        rng = np.random.default_rng(8)
+        for _ in range(500):
+            f = self.fam(rng, "abc")
+            if not f.compatible():
+                continue
+            d = random_set(rng)
+            try:
+                g = f.extended("a", d)
+            except Conflict:
+                g = None
+            try:
+                h = f.with_region("a", f["a"] | d)
+            except Conflict:
+                h = None
+            self.assertEqual(g is None, h is None)
+            if g is not None:
+                self.assertEqual(g["a"], h["a"])
+
     def test_conflict_names_blockers(self):
         f = Reservations(self.D, {"a": frozenset({1}), "b": frozenset({2}), "c": frozenset({3})})
         with self.assertRaises(Conflict) as cm:

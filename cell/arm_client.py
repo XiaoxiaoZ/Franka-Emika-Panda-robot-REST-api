@@ -159,62 +159,80 @@ class HttpArm:
         return np.array(self._get("/joints")["positions"], float)
 
 
+_OFF = 1 << 20                                     # voxel index offset (keys stay positive)
+
+
+def _key(ix):
+    ix = ix.astype(np.int64) + _OFF
+    return (ix[:, 2] << 42) | (ix[:, 1] << 21) | ix[:, 0]
+
+
+def _unkey(k):
+    m = (1 << 21) - 1
+    return np.stack([k & m, (k >> 21) & m, k >> 42], axis=1) - _OFF
+
+
+def piece_voxels(p, voxel):
+    """Voxel keys a piece may touch (cached on the piece). A voxel is dropped
+    only if the piece provably cannot touch it: capsules/spheres by exact
+    distance from the voxel centre, other convex pieces by a
+    separating-direction certificate."""
+    ck = ("voxels", voxel)
+    if ck in p.cache:
+        return p.cache[ck]
+    half = voxel * math.sqrt(3) / 2
+    lo = np.floor((p.lo - half) / voxel).astype(int)
+    hi = np.floor((p.hi + half) / voxel).astype(int)
+    ix = np.stack(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij"), -1).reshape(-1, 3)
+    c = (ix + 0.5) * voxel
+    if p.kind in ("capsule", "sphere"):
+        a, b = p.points[0], p.points[-1]
+        d = b - a
+        dd = float(d @ d)
+        t = np.zeros(len(c)) if dd == 0 else np.clip((c - a) @ d / dd, 0, 1)
+        keep = np.linalg.norm(c - (a + np.outer(t, d)), axis=1) <= p.radius + half
+    else:
+        u = c - p.points.mean(axis=0)
+        n = np.linalg.norm(u, axis=1, keepdims=True)
+        u = np.divide(u, n, out=np.zeros_like(u), where=n > 0)
+        lb = np.einsum("ij,ij->i", u, c) - (u @ p.points.T).max(axis=1)   # certified gap along u
+        keep = lb <= p.radius + half
+    k = _key(ix[keep])
+    p.cache[ck] = k
+    return k
+
+
+def region_voxels(region, voxel):
+    """Voxelisation is a homomorphism from (regions, ∪) to (voxel sets, ∪):
+    the cover of a union is the union of the (cached) covers of its pieces."""
+    if region.is_empty():
+        return np.zeros(0, np.int64)
+    return np.unique(np.concatenate([piece_voxels(p, voxel) for p in region.pieces]))
+
+
 def voxel_boxes(region, voxel):
     """Cover a region with axis-aligned boxes ((center), (size)) on a grid.
-
-    Sound: a voxel is dropped only if the piece provably cannot touch it --
-    for capsules/spheres by exact distance from the voxel centre, for other
-    convex pieces by a separating-direction certificate. So the cover
-    extends at most voxel*sqrt(3) beyond the region (keep that below the
-    cell's delta, or the cover can reach the planning arm itself).
-    Voxels are merged into runs along x, then runs into rectangles along y."""
-    if region.is_empty():
+    Sound (see piece_voxels); the cover extends at most voxel*sqrt(3) beyond
+    the region -- keep that below the cell's delta, or the cover can reach
+    the planning arm itself. Voxels are merged into runs along x, runs into
+    rectangles along y (vectorised)."""
+    k = region_voxels(region, voxel)
+    if k.size == 0:
         return []
-    cells = set()
-    half = voxel * math.sqrt(3) / 2
-    for p in region.pieces:
-        lo = np.floor((p.lo - half) / voxel).astype(int)
-        hi = np.floor((p.hi + half) / voxel).astype(int)
-        ix = np.stack(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij"), -1).reshape(-1, 3)
-        c = (ix + 0.5) * voxel
-        if p.kind in ("capsule", "sphere"):
-            a, b = p.points[0], p.points[-1]
-            d = b - a
-            dd = float(d @ d)
-            t = np.zeros(len(c)) if dd == 0 else np.clip((c - a) @ d / dd, 0, 1)
-            keep = np.linalg.norm(c - (a + np.outer(t, d)), axis=1) <= p.radius + half
-        else:
-            u = c - p.points.mean(axis=0)
-            n = np.linalg.norm(u, axis=1, keepdims=True)
-            u = np.divide(u, n, out=np.zeros_like(u), where=n > 0)
-            lb = np.einsum("ij,ij->i", u, c) - (u @ p.points.T).max(axis=1)   # certified gap along u
-            keep = lb <= p.radius + half
-        cells.update(map(tuple, ix[keep]))
-    runs = {}                                      # (z, x0, len) -> sorted ys
-    rows = {}
-    for x, y, z in cells:
-        rows.setdefault((y, z), []).append(x)
-    for (y, z), xs in rows.items():
-        xs.sort()
-        s = prev = xs[0]
-        for x in xs[1:] + [None]:
-            if x is not None and x == prev + 1:
-                prev = x
-                continue
-            runs.setdefault((z, s, prev - s + 1), []).append(y)
-            if x is not None:
-                s = prev = x
-    boxes = []
-    for (z, x0, nx), ys in runs.items():
-        ys.sort()
-        s = prev = ys[0]
-        for y in ys[1:] + [None]:
-            if y is not None and y == prev + 1:
-                prev = y
-                continue
-            ny = prev - s + 1
-            boxes.append((((x0 + nx / 2) * voxel, (s + ny / 2) * voxel, (z + 0.5) * voxel),
-                          (nx * voxel, ny * voxel, voxel)))
-            if y is not None:
-                s = prev = y
-    return [(tuple(round(v, 6) for v in c), tuple(round(v, 6) for v in sz)) for c, sz in boxes]
+    # runs along x: consecutive keys differ by 1 within one (y, z) row
+    start = np.r_[True, np.diff(k) != 1]
+    sid = np.cumsum(start) - 1
+    first = _unkey(k[start])
+    length = np.bincount(sid)
+    x0, y, z = first[:, 0], first[:, 1], first[:, 2]
+    # rectangles: runs with equal (z, x0, length) and consecutive y
+    order = np.lexsort((y, length, x0, z))
+    x0, y, z, length = x0[order], y[order], z[order], length[order]
+    same = np.r_[False, (z[1:] == z[:-1]) & (x0[1:] == x0[:-1]) & (length[1:] == length[:-1]) & (y[1:] == y[:-1] + 1)]
+    rid = np.cumsum(~same) - 1
+    y0 = y[~same]
+    ny = np.bincount(rid)
+    x0, z, length = x0[~same], z[~same], length[~same]
+    c = np.stack([(x0 + length / 2) * voxel, (y0 + ny / 2) * voxel, (z + 0.5) * voxel], 1)
+    sz = np.stack([length * voxel, ny * voxel, np.full(len(z), voxel)], 1)
+    return [(tuple(np.round(a, 6)), tuple(np.round(b, 6))) for a, b in zip(c.tolist(), sz.tolist())]

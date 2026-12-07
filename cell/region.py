@@ -33,7 +33,7 @@ _MAX_ITER = 64
 
 class Piece:
     """conv(points) ⊕ ball(radius). Immutable."""
-    __slots__ = ("points", "radius", "lo", "hi", "kind")
+    __slots__ = ("points", "radius", "lo", "hi", "kind", "cache")
 
     def __init__(self, points, radius=0.0, kind="convex"):
         p = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -45,12 +45,18 @@ class Piece:
         self.points, self.radius, self.kind = p, float(radius), kind
         self.lo = p.min(axis=0) - self.radius        # axis-aligned bounds,
         self.hi = p.max(axis=0) + self.radius        # used as a broad phase
+        self.cache = {}                              # derived data (e.g. voxel cover), per piece
 
     def inflate(self, d):
         return Piece(self.points, self.radius + d, self.kind)
 
     def transformed(self, R, t):
-        return Piece(self.points @ np.asarray(R).T + np.asarray(t), self.radius, self.kind)
+        R, t = np.asarray(R, float), np.asarray(t, float)
+        key = ("tf", R.tobytes(), t.tobytes())       # same rigid motion -> same (cached) piece
+        p = self.cache.get(key)
+        if p is None:
+            p = self.cache[key] = Piece(self.points @ R.T + t, self.radius, self.kind)
+        return p
 
     def __repr__(self):
         return f"Piece({self.kind}, n={len(self.points)}, r={self.radius:.4f})"
@@ -158,12 +164,20 @@ def _aabb_gap(a, b):
 # ---- regions ----------------------------------------------------------------
 
 class Region:
-    """Finite union of pieces in one frame (the cell frame by convention)."""
-    __slots__ = ("pieces", "_arr")
+    """Finite union of pieces in one frame (the cell frame by convention).
 
-    def __init__(self, pieces=()):
+    A region made by join_all remembers the regions it was joined from
+    (`parts`, flattened to leaves): the separation test uses their bounding
+    boxes as a second broad-phase level (a swept tether is a few hundred
+    pieces per segment, thousands in total)."""
+    __slots__ = ("pieces", "_arr", "parts", "_bounds", "_leafb")
+
+    def __init__(self, pieces=(), parts=None):
         self.pieces = tuple(pieces)
         self._arr = None
+        self.parts = parts
+        self._bounds = None
+        self._leafb = None
 
     def arrays(self):
         """Stacked per-piece data for the vectorised tests (cached):
@@ -194,16 +208,48 @@ class Region:
     def inflate(self, d):
         if d < 0:
             raise ValueError("inflate only grows (shrinking is not sound)")
+        if self.parts:
+            return join_all([r.inflate(d) for r in self.parts])
         return Region(p.inflate(d) for p in self.pieces)
 
     def transformed(self, R, t):
+        if self.parts:
+            return join_all([r.transformed(R, t) for r in self.parts])
         return Region(p.transformed(R, t) for p in self.pieces)
 
     def bounds(self):
         if not self.pieces:
             return None
-        return (np.min([p.lo for p in self.pieces], axis=0),
-                np.max([p.hi for p in self.pieces], axis=0))
+        if self._bounds is None:
+            lo, hi = self.arrays()[:2]
+            self._bounds = (lo.min(axis=0), hi.max(axis=0))
+        return self._bounds
+
+    def leaves(self):
+        return self.parts if self.parts else (self,)
+
+    def chunks(self):
+        """Consecutive leaves grouped into flat regions of >= _CHUNK pieces,
+        with their bounding boxes (cached): big enough to vectorise well,
+        small enough for their boxes to prune."""
+        if self._leafb is None:
+            groups, cur, n = [], [], 0
+            for r in self.leaves():
+                cur.append(r)
+                n += len(r.pieces)
+                if n >= _CHUNK:
+                    groups.append(cur)
+                    cur, n = [], 0
+            if cur:
+                groups.append(cur)
+            regs = []
+            for g in groups:
+                r = Region([p for l in g for p in l.pieces])
+                if all(l._arr is not None for l in g):
+                    r._arr = tuple(np.concatenate([l._arr[i] for l in g]) for i in range(6))
+                regs.append(r)
+            self._leafb = (regs, np.array([r.bounds() for r in regs]))
+        return self._leafb
 
     def __len__(self):
         return len(self.pieces)
@@ -216,12 +262,12 @@ class Region:
 
 
 def join_all(regions):
-    regions = [r for r in regions if r.pieces]
-    if len(regions) == 1:
-        return regions[0]
-    out = Region([p for r in regions for p in r.pieces])
-    if out.pieces and all(r._arr is not None for r in regions):     # reuse cached arrays
-        out._arr = tuple(np.concatenate([r._arr[i] for r in regions]) for i in range(6))
+    leaves = [l for r in regions if r.pieces for l in r.leaves()]
+    if len(leaves) == 1:
+        return leaves[0]
+    out = Region([p for r in leaves for p in r.pieces], parts=tuple(leaves) or None)
+    if out.pieces and all(r._arr is not None for r in leaves):     # reuse cached arrays
+        out._arr = tuple(np.concatenate([r._arr[i] for r in leaves]) for i in range(6))
     return out
 
 
@@ -252,6 +298,8 @@ def seg_seg_dist_batch(P0, P1, Q0, Q1):
 
 
 _BLOCK = 512
+_TWO_LEVEL_MIN = 50000          # piece pairs above which chunk boxes are tested first
+_CHUNK = 256                    # pieces per chunk
 
 
 def closest_pair(a, b, delta):
@@ -263,6 +311,21 @@ def closest_pair(a, b, delta):
     convex search for everything else."""
     if a.is_empty() or b.is_empty():
         return None
+    if (a.parts or b.parts) and len(a.pieces) * len(b.pieces) > _TWO_LEVEL_MIN:
+        (la, A), (lb_, B) = a.chunks(), b.chunks()  # second broad-phase level: chunk boxes
+        gap = np.maximum(0.0, np.maximum(A[:, None, 0] - B[None, :, 1], B[None, :, 0] - A[:, None, 1]))
+        I, J = np.nonzero(np.einsum("ijk,ijk->ij", gap, gap) < delta * delta)
+        offa = np.cumsum([0] + [len(r.pieces) for r in la])
+        offb = np.cumsum([0] + [len(r.pieces) for r in lb_])
+        for i, j in zip(I, J):
+            hit = _closest_flat(la[i], lb_[j], delta)
+            if hit is not None:
+                return (int(offa[i] + hit[0]), int(offb[j] + hit[1]), hit[2], hit[3])
+        return None
+    return _closest_flat(a, b, delta)
+
+
+def _closest_flat(a, b, delta):
     alo, ahi, aseg, ap0, ap1, ar = a.arrays()
     blo, bhi, bseg, bp0, bp1, br = b.arrays()
     g = np.maximum(0.0, np.maximum(alo.min(0) - bhi.max(0), blo.min(0) - ahi.max(0)))

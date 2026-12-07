@@ -141,6 +141,18 @@ class Reservations:
         m[owner] = region
         return Reservations(self.domain, m, _checked=True)
 
+    def extended(self, owner, delta):
+        """with_region(owner, self[owner] ∪ delta), checking only `delta`:
+        the family is already compatible, and by the join law
+        (b apart from x ∪ y  <=>  b apart from x and from y) only the new
+        part can conflict. Raises Conflict naming the blockers."""
+        b = self.blockers(owner, delta)
+        if b:
+            raise Conflict(owner, b)
+        m = dict(self._m)
+        m[owner] = self.domain.join(self[owner], delta)
+        return Reservations(self.domain, m, _checked=True)
+
     def shrunk(self, owner, region):
         """Like with_region, for a region the caller claims is contained in
         the current one. By downward closure that can never conflict, so a
