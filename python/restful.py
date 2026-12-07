@@ -68,6 +68,9 @@ DEBUG = os.environ.get('FRANKA_RESTFUL_DEBUG', '0') == '1'
 
 @app.errorhandler(Exception)
 def _on_unhandled_exception(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):          # 404 / 405 / 413 ... keep their status
+        return jsonify({"error": type(e).__name__, "message": str(e)}), e.code
     log.exception("Unhandled exception in handler")
     return jsonify({"error": type(e).__name__, "message": str(e)}), 500
 
@@ -198,7 +201,8 @@ try:
     from moveit_msgs.srv import GetPlanningScene as _GPS
     _geometry = robot_geometry.RobotGeometry(
         rospy.get_param("/robot_description"),
-        attached_fn=robot_geometry.attached_from_scene(rospy.ServiceProxy("/get_planning_scene", _GPS)))
+        attached_fn=robot_geometry.attached_from_scene(rospy.ServiceProxy("/get_planning_scene", _GPS)),
+        padding_fn=lambda: scene_core.io.get_padding())
     cell_arm_api.init(robot, _geometry, moveit_lock)
 except Exception as _e:
     rospy.logerr("cell contract endpoints unavailable: %s", _e)

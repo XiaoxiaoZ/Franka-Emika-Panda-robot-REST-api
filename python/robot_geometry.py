@@ -135,10 +135,15 @@ def fit_capsule(elements):
 # ---- the model --------------------------------------------------------------------
 
 class RobotGeometry:
-    def __init__(self, urdf_xml, attached_fn=None, logger=None):
-        """attached_fn() -> list of (link, [(points_in_link_frame, radius)], id)."""
+    def __init__(self, urdf_xml, attached_fn=None, logger=None, padding_fn=None):
+        """attached_fn() -> list of (link, [(points_in_link_frame, radius)], id);
+        padding_fn() -> {link: padding_m} as move_group applies it (robot vs
+        world). Padding grows every piece of that link (and of objects
+        attached to it): without it the planner's geometry would exceed the
+        declared model (law L1 -- found by the conformance suite)."""
         self.log = logger
         self.attached_fn = attached_fn
+        self.padding_fn = padding_fn
         self._lock = threading.Lock()
         root = ET.fromstring(urdf_xml)
         self.joints = {}                     # child link -> joint dict
@@ -258,8 +263,15 @@ class RobotGeometry:
     def model(self, fidelity):
         with self._lock:
             groups = self._elements()
-            key = json.dumps([(l, src, [np.round(p, 9).tolist() for p, _ in els]) for l, src, els in groups
-                              if src.startswith("attached:")], sort_keys=True)
+            pad = {}
+            if self.padding_fn:
+                try:
+                    pad = {k: float(v) for k, v in (self.padding_fn() or {}).items()}
+                except Exception:
+                    pad = {}
+            key = json.dumps([[(l, src, [np.round(p, 9).tolist() for p, _ in els]) for l, src, els in groups
+                               if src.startswith("attached:")], sorted((k, round(v, 9)) for k, v in pad.items())],
+                             sort_keys=True)
             h = "sha256:" + hashlib.sha256(key.encode()).hexdigest()[:16]
             if self._hash != h:
                 self._models, self._hash = {}, h
@@ -268,6 +280,9 @@ class RobotGeometry:
                 for link, src, elements in groups:
                     if not elements:
                         continue
+                    own = src.split(":", 1)[1] if src.startswith("link:") else link
+                    pd = max(pad.get(own, 0.0), pad.get(link, 0.0))
+                    elements = [(p, r + pd) for p, r in elements]
                     if fidelity == "capsule":
                         p0, p1, R = fit_capsule(elements)
                         pieces = [{"kind": "capsule", "points": [p0.tolist(), p1.tolist()], "radius": R, "source": src}]
