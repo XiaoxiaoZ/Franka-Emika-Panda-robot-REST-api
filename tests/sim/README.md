@@ -13,3 +13,16 @@ Scratch data (state, files, logs) goes to `$SIM_DIR` (default /tmp/franka_sim).
 `test_p1.py` covers P1 (T18 attach/detach, T19 ACM, padding, /robot/tf, /plan/ik,
 check_trajectory, dry_run_sequence, restart persistence); `p1_only.sh` runs just those.
 `test_p2.py` / `p2_only.sh`: object colours (as RViz receives them) and file cleanup.
+
+## Two arms (multi-arm cell)
+
+`SIM_ID` selects an independent sim: master 11312+SIM_ID, API 5100+SIM_ID, files in /tmp/franka_sim[SIM_ID].
+
+```bash
+SIM_ID=0 tests/sim/start_sim.sh; SIM_ID=1 tests/sim/start_sim.sh
+for i in 0 1; do SIM_ID=$i FRANKA_ALLOW_EXECUTE=1 FRANKA_VIRTUAL_WALLS=0 tests/sim/restart_server.sh; done
+python3 tests/cell/moveit_two_arms.py            # see docs/cell_design.md section 8
+```
+
+`FRANKA_ALLOW_EXECUTE=1` enables `/plan/<id>/execute` -- simulation only (S3 is still open).
+`FRANKA_VIRTUAL_WALLS=0` drops the lab's virtual walls; start a fresh demo.launch if a previous server already added them.

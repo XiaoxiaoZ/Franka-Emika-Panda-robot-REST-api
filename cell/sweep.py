@@ -120,37 +120,72 @@ class Swept:
 class Sweeper:
     """Sound sweeps for one arm, in the cell frame.
 
-    geometry(q) -> Region in the arm's base frame (contract law L1);
-    mount = (R, t) places the base in the cell; lipschitz L and tracking
-    error eps come from the arm's declared contract (law L7); h is the
-    sampling step in rad (inf-norm)."""
+    geometry(q) -> Region in the arm's base frame (contract law L1), or
+    geometry_batch([q...]) -> [Region...] for remote arms; mount = (R, t)
+    places the base in the cell.
 
-    def __init__(self, geometry, lipschitz, tracking_eps=0.0, h=0.05,
-                 mount=(np.eye(3), np.zeros(3)), mount_error_m=0.0):
-        if lipschitz < 0 or tracking_eps < 0 or h <= 0 or mount_error_m < 0:
+    lipschitz: a scalar L (|dx| <= L·|dq|_inf) or per-joint r_j
+    (|dx| <= Σ r_j·|dq_j|), from the arm's declared contract (law L7);
+    tracking_eps (m) covers execution error; mount_error_m covers the
+    calibration of the mount.
+
+    Sampling: consecutive samples are spaced so that the interpolation
+    inflation (half the Lipschitz bound of one step) is at most
+    `max_inflation` metres, or, if that is not given, so that the step is
+    at most h rad (inf-norm)."""
+
+    def __init__(self, geometry=None, lipschitz=0.0, tracking_eps=0.0, h=0.05,
+                 mount=(np.eye(3), np.zeros(3)), mount_error_m=0.0,
+                 geometry_batch=None, max_inflation=None):
+        L = np.atleast_1d(np.asarray(lipschitz, float))
+        if np.any(L < 0) or tracking_eps < 0 or h <= 0 or mount_error_m < 0 \
+                or (max_inflation is not None and max_inflation <= 0):
             raise ValueError("bad sweeper constants")
-        self.geometry, self.L, self.eps, self.h = geometry, lipschitz, tracking_eps, h
+        if geometry is None and geometry_batch is None:
+            raise ValueError("need geometry or geometry_batch")
+        self.geometry, self.geometry_batch = geometry, geometry_batch
+        self.L, self.eps, self.h, self.max_inflation = L, tracking_eps, h, max_inflation
         self.R, self.t = np.asarray(mount[0], float), np.asarray(mount[1], float)
         self.mount_error = mount_error_m
 
-    def _at(self, q):
-        return self.geometry(np.asarray(q, float)).transformed(self.R, self.t)
+    def _travel(self, dq):
+        """Bound on point travel for a joint step dq."""
+        dq = np.abs(dq)
+        return float(self.L[0] * dq.max()) if self.L.size == 1 else float(self.L @ dq)
+
+    def _geoms(self, Q):
+        if self.geometry_batch is not None:
+            out = self.geometry_batch(Q) if len(Q) else []
+        else:
+            out = [self.geometry(q) for q in Q]
+        return [g.transformed(self.R, self.t) for g in out]
+
+    def _samples(self, q0, q1):
+        if self.max_inflation is not None:
+            n = max(1, int(math.ceil(self._travel(q1 - q0) / (2 * self.max_inflation))))
+        else:
+            span = float(np.max(np.abs(q1 - q0))) if q0.size else 0.0
+            n = max(1, int(math.ceil(span / self.h)))
+        return [q0 + (q1 - q0) * (i / n) for i in range(n + 1)], self._travel((q1 - q0) / n) / 2
 
     def point(self, q):
         """Every configuration within the tracking error of q."""
-        return self._at(q).inflate(self.eps + self.mount_error)
+        return self._geoms([np.asarray(q, float)])[0].inflate(self.eps + self.mount_error)
 
     def segment(self, q0, q1):
-        q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
-        span = float(np.max(np.abs(q1 - q0))) if q0.size else 0.0
-        n = max(1, int(math.ceil(span / self.h)))
-        step = span / n
-        samples = [self._at(q0 + (q1 - q0) * (i / n)) for i in range(n + 1)]
-        return rg.join_all(samples).inflate(self.L * step / 2 + self.eps + self.mount_error)
+        return self(Path([q0, q1])).segments[0]
 
     def __call__(self, path):
         w = path.waypoints
-        return Swept(self.point(w[0]), [self.segment(w[i], w[i + 1]) for i in range(len(w) - 1)])
+        plan, Q = [], [w[0]]
+        for i in range(len(w) - 1):
+            qs, infl = self._samples(w[i], w[i + 1])
+            plan.append((len(Q) - 1, len(qs), infl))        # samples overlap at the joints
+            Q.extend(qs[1:])
+        G = self._geoms(Q)
+        base = self.eps + self.mount_error
+        segs = [rg.join_all(G[k:k + n]).inflate(infl + base) for k, n, infl in plan]
+        return Swept(G[0].inflate(base), segs)
 
 
 class Tether:

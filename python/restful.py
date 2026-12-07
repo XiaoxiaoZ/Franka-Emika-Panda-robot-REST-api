@@ -54,6 +54,10 @@ app.register_blueprint(scene_v2_api.bp)
 app.register_blueprint(plan_api.bp)
 # /robot/tf, /robot/description: read-only model facts for frame checks.
 app.register_blueprint(robot_api.bp)
+# /robot/contract, /robot/geometry/*, /plan/from_path (+ execute only with
+# FRANKA_ALLOW_EXECUTE=1): the arm side of the multi-arm cell contract.
+import cell_arm_api
+app.register_blueprint(cell_arm_api.bp)
 
 # Flask debug mode (and its auto-reloader). The reloader re-executes this
 # module in a child process, so module-level singletons are built twice unless
@@ -86,7 +90,9 @@ rospy.loginfo("franka_gripper action servers are ready (or timed out).")
 robot.add_floor()
 # Safety walls: fence the arm into the working quadrant (people stand in the
 # other regions). See MoveGroupPythonInterfaceTutorial.add_virtual_walls.
-robot.add_virtual_walls()
+# FRANKA_VIRTUAL_WALLS=0 leaves them out (simulated multi-arm cells only).
+if os.environ.get("FRANKA_VIRTUAL_WALLS", "1") != "0":
+    robot.add_virtual_walls()
 
 # CAD models / detected objects in the planning scene. State lives next to
 # the /files store and is re-applied here because move_group forgets its
@@ -187,6 +193,15 @@ except Exception as _e:
 scene_v2_api.init(scene_core, moveit_lock, _robot_info)
 plan_api.init(robot, scene_core, moveit_lock)
 robot_api.init(robot)
+try:
+    import robot_geometry
+    from moveit_msgs.srv import GetPlanningScene as _GPS
+    _geometry = robot_geometry.RobotGeometry(
+        rospy.get_param("/robot_description"),
+        attached_fn=robot_geometry.attached_from_scene(rospy.ServiceProxy("/get_planning_scene", _GPS)))
+    cell_arm_api.init(robot, _geometry, moveit_lock)
+except Exception as _e:
+    rospy.logerr("cell contract endpoints unavailable: %s", _e)
 
 # Wrist camera (Intel RealSense D435 + its 3D-printed mount) attached to the
 # hand, so plan-only checks represent the real robot. Geometry is given in
