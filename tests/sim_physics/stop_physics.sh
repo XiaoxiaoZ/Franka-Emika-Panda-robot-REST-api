@@ -8,7 +8,9 @@ if [ -f "$SIM_DIR/roslaunch.pid" ]; then
   for i in $(seq 1 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
   kill -9 "$p" 2>/dev/null; rm -f "$SIM_DIR/roslaunch.pid"
 fi
-# gzserver can outlive roslaunch: kill the one serving OUR gazebo master port
-g=$(ss -ltnp 2>/dev/null | awk '$4 ~ /:11365$/{print $NF}' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
-[ -n "$g" ] && kill -9 "$g"
+# gzserver and rosmaster can outlive roslaunch: kill the ones on OUR ports only
+for port in 11365 "$SIM_MASTER_PORT"; do
+  g=$(ss -ltnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print $NF}' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+  [ -n "$g" ] && kill -9 "$g"
+done
 echo "physics sim stopped"
