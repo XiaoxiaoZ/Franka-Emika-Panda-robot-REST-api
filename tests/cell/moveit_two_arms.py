@@ -233,10 +233,8 @@ def main():
                 # the arm checks the path against its own scene: show it what the
                 # others hold NOW (the grant guarantees separation from it)
                 _t = time.perf_counter()
-                arms[m.arm].show_obstacles(cell.res.others(m.arm), belief[m.arm])
-                phase["show_obstacles"] += time.perf_counter() - _t
-                _t = time.perf_counter()
-                pid = arms[m.arm].start(m.path, velocity_scaling=args.speed)
+                pid = arms[m.arm].start_in_view(m.path, cell.res.others(m.arm), belief[m.arm],
+                                                velocity_scaling=args.speed)
                 phase["start"] += time.perf_counter() - _t
                 running[m.arm] = (pid, m)
                 print(f"[{time.time() - t0:6.1f}s] {m.arm} start {m.kind:7s} "

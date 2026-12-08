@@ -165,8 +165,7 @@ def main():
         t1 = time.time()
         while time.time() - t1 < timeout:
             for m in cell.tick():
-                arms[m.arm].show_obstacles(cell.res.others(m.arm), belief[m.arm])
-                running[m.arm] = (arms[m.arm].start(m.path, velocity_scaling=0.5), m)
+                running[m.arm] = (arms[m.arm].start_in_view(m.path, cell.res.others(m.arm), belief[m.arm], velocity_scaling=0.5), m)
                 say(f"{m.arm} {m.kind} ({m.path.n_segments} seg)")
             for n, (pid, m) in list(running.items()):
                 e = arms[n].execution()

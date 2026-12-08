@@ -37,6 +37,11 @@ class HttpArm:
     def __init__(self, url, fidelity="capsule", timeout=60):
         self.url, self.fidelity, self.timeout = url.rstrip("/"), fidelity, timeout
         self.lease_token, self.lease_lost, self._hb_stop = None, None, None
+        # The arm's own scene holds ONE obstacle view at a time. "push a view,
+        # then plan / check / execute against it" must not interleave with
+        # another thread doing the same with a different view (background
+        # planning vs. starting a motion): one lock per arm.
+        self.scene_lock = threading.RLock()
         self.contract = self._get("/robot/contract")
         self._load_model()
         self._last_obstacles = None
@@ -167,6 +172,10 @@ class HttpArm:
 
     def planner(self, mount, planning_time=3.0):
         def plan(q0, q1, obstacles):
+            with self.scene_lock:
+                return _plan(q0, q1, obstacles)
+
+        def _plan(q0, q1, obstacles):
             self.show_obstacles(obstacles, mount)
             self.stats["plans"] += 1
             r = self._post("/plan/dry_run", {
@@ -188,6 +197,10 @@ class HttpArm:
         """path_ok for the cell: the arm checks a joint path against its own
         scene (self-collision, its private walls/limits), shown the others."""
         def ok(path, obstacles):
+            with self.scene_lock:
+                return _ok(path, obstacles)
+
+        def _ok(path, obstacles):
             self.show_obstacles(obstacles, mount)
             # Joint limits need no check: both ends come from the arm's own plans
             # and a box of limits is convex, so the straight line stays inside.
@@ -205,6 +218,13 @@ class HttpArm:
         if not e.get("executing"):
             raise ArmError(f"execute refused: {e}")
         return r["plan_id"]
+
+    def start_in_view(self, path, obstacles_cell, mount, velocity_scaling=0.5):
+        """Show the arm what the others hold now, then let it check and start
+        the path -- atomically with respect to background planning."""
+        with self.scene_lock:
+            self.show_obstacles(obstacles_cell, mount)
+            return self.start(path, velocity_scaling=velocity_scaling)
 
     def execution(self):
         return self._get("/plan/execution")
