@@ -14,8 +14,22 @@ from cell.sweep import Path, Sweeper
 
 
 class PlanarArm:
-    def __init__(self, lengths=(0.4, 0.3, 0.2), radius=0.035):
-        self.lengths, self.radius = tuple(lengths), radius
+    """tool = (length, radius): a held object, a capsule continuing the last link."""
+
+    def __init__(self, lengths=(0.4, 0.3, 0.2), radius=0.035, tool=None):
+        self.lengths, self.radius, self.tool = tuple(lengths), radius, tool
+
+    def with_tool(self, tool):
+        return PlanarArm(self.lengths, self.radius, tool)
+
+    def tool_region(self, q):
+        """The held object alone (base frame), or an empty region."""
+        if not self.tool:
+            return rg.Region()
+        c = self.centerline(q)
+        d = c[-1] - c[-2]
+        d = d / np.linalg.norm(d)
+        return rg.Region([rg.capsule(c[-1] + d * self.tool[1], c[-1] + d * (self.tool[0] - self.tool[1]), self.tool[1])])
 
     def centerline(self, q):
         pts, ang, p = [np.zeros(3)], 0.0, np.zeros(3)
@@ -27,12 +41,14 @@ class PlanarArm:
 
     def geometry(self, q):
         c = self.centerline(q)
-        return rg.Region([rg.capsule(c[i], c[i + 1], self.radius) for i in range(len(c) - 1)])
+        return rg.Region([rg.capsule(c[i], c[i + 1], self.radius) for i in range(len(c) - 1)]).join(self.tool_region(q))
 
     def lipschitz(self):
         """Centerline points move <= sum_j (reach beyond joint j) * |dq_j|;
         the ball part of a capsule moves rigidly with its centerline."""
         L = list(self.lengths)
+        if self.tool:
+            L[-1] += self.tool[0]
         return float(sum(sum(L[j:]) for j in range(len(L))))
 
 

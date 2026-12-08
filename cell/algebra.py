@@ -163,6 +163,32 @@ class Reservations:
             raise LawViolation(f"shrinking {owner} conflicts with {e.blockers}: "
                                "the new region was not inside the old one") from e
 
+    def merge(self, into, frm):
+        """Ownership transfer: `frm`'s region becomes part of `into`'s and
+        `frm` disappears. Needs NO check: every third owner is apart from
+        both, hence (join law) from their union; and the pair itself is no
+        longer required to be apart -- one owner may touch its own things
+        (a gripper its part)."""
+        if frm not in self._m or into == frm:
+            raise KeyError(frm)
+        m = dict(self._m)
+        r = m.pop(frm)
+        m[into] = self.domain.join(m.get(into, self.domain.empty()), r)
+        return Reservations(self.domain, m, _checked=True)
+
+    def split(self, owner, rest, new_owner, part):
+        """Inverse of merge: `owner` keeps `rest`, `new_owner` gets `part`.
+        The caller claims rest ∪ part ⊆ the old region, so third owners need
+        no check; only rest vs part must now be apart (they are different
+        owners again). Raises Conflict if they are not (yet)."""
+        if new_owner in self._m:
+            raise KeyError(f"{new_owner} exists")
+        if not self.domain.separated(rest, part):
+            raise Conflict(new_owner, [owner])
+        m = dict(self._m)
+        m[owner], m[new_owner] = rest, part
+        return Reservations(self.domain, m, _checked=True)
+
     def without(self, owner):
         m = dict(self._m)
         m.pop(owner, None)

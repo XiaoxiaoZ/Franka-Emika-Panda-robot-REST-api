@@ -6,8 +6,11 @@ simulator in the tests, an HTTP client of the arm APIs later -- executes
 the motions.
 
 State
-  res        Reservations over owners = arms + 'env'      (I1: compatible)
-  tethers    per arm, a path home -> here and its sweep    (res[arm] = tether.region())
+  res        Reservations over owners = arms + 'env' + 'obj:<name>'   (I1: compatible)
+  tethers    per arm, a path home -> here and its sweep
+             res[arm] = tether.region() ∪ placed objects it still answers for
+  objects    take (merge, free) / attach (growth, checked) / detach (shrink, free)
+             / release (split, once provably apart)
   queue      waiting requests in ticket order
 
 Rules, each a one-liner over the algebra
@@ -43,6 +46,7 @@ from .frames import Belief
 from .sweep import Tether
 
 ENV = "env"
+OBJ = "obj:"
 _PENDING = object()          # _try_grant: the plan is still being computed
 
 
@@ -89,7 +93,7 @@ class Motion:
 
 
 class Cell:
-    def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False):
+    def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False, objects=None):
         self.domain, self.tighten, self.parallel = domain, tighten, parallel_planning
         self._pool = None
         if parallel_planning:
@@ -103,10 +107,16 @@ class Cell:
         self.env = domain.empty() if env is None else env
         self.tethers = {n: Tether.at_home(a.home, a.sweeper) for n, a in self.arms.items()}
         self.home_regions = {n: t.region() for n, t in self.tethers.items()}
+        self.objects = {}                                # object -> owner currently responsible
+        self.held = {}                                   # arm -> {object: region} it carries or must still leave
+        owned = {**self.home_regions, ENV: self.env}
+        for name, reg in (objects or {}).items():
+            owned[OBJ + name] = reg
+            self.objects[name] = OBJ + name
         try:
-            self.res = Reservations(domain, {**self.home_regions, ENV: self.env})
+            self.res = Reservations(domain, owned)
         except Conflict as e:
-            raise LayoutError(f"homes/environment overlap: {e}") from e
+            raise LayoutError(f"homes/environment/objects overlap: {e}") from e
         self.busy = {}                                   # arm -> Motion
         self.local = {n: collections.deque() for n in self.arms}
         self.queue = []                                  # waiting, ticket order
@@ -172,7 +182,7 @@ class Cell:
         """The motion of `arm` finished (the arm is at motion.path.end)."""
         m = self.busy.pop(arm)
         if m.kind == "retract":
-            self.res = self.res.shrunk(arm, m.tether.region())     # lemma 1
+            self.res = self.res.shrunk(arm, self._region_of(arm, m.tether))     # lemma 1
             self.tethers[arm] = m.tether
             for r in self.queue:                                   # start moved
                 if r.arm == arm:
@@ -208,8 +218,8 @@ class Cell:
             sw = arm.sweeper.with_mount(belief)
             tether = Tether(self.tethers[name].path, sw(self.tethers[name].path))
             try:
-                res = self.res.with_region(name, tether.region()) if tight \
-                    else self.res.shrunk(name, tether.region())
+                res = self.res.with_region(name, self._region_of(name, tether)) if tight \
+                    else self.res.shrunk(name, self._region_of(name, tether))
             except Conflict:
                 continue
             break
@@ -231,6 +241,91 @@ class Cell:
             self.events.append(("retry", r.arm, r.id))
         self.deferred = []
         return belief
+
+    # ---- objects: take, attach, detach, release --------------------------------------
+
+    def take(self, arm, obj):
+        """Ownership transfer obj -> arm (Reservations.merge: no check). From
+        now on the arm may touch the object; everybody else still avoids it."""
+        owner = self.objects[obj]
+        if owner == arm:
+            return
+        if owner != OBJ + obj:
+            raise LawViolation(f"{obj} is held by {owner}")
+        self.held.setdefault(arm, {})[obj] = self.res[owner]
+        self.res = self.res.merge(arm, owner)
+        self.objects[obj] = arm
+        self.events.append(("take", arm, obj))
+
+    def _region_of(self, arm, tether=None):
+        """The arm's tether plus every placed object it must still answer for."""
+        t = self.tethers[arm] if tether is None else tether
+        regs = [t.region()] + [r for r in self.held.get(arm, {}).values() if r is not None]
+        return join_all(self.domain, regs)
+
+    def _object_regions(self, except_arm=None):
+        """Every object resting somewhere: free ones and placed ones an arm
+        still answers for (claims must avoid them: retraction does not move them)."""
+        regs = [self.res[o] for o in self.res.owners() if str(o).startswith(OBJ)]
+        regs += [r for a, h in self.held.items() if a != except_arm for r in h.values() if r is not None]
+        return regs
+
+    def attach(self, arm, obj, sweeper):
+        """The arm's geometry now includes `obj` (`sweeper` describes it):
+        re-sweep the whole tether -- retracting carries the object along --
+        a GROWTH, so it is checked like a grant. Raises Conflict (nothing
+        changed) if it does not fit yet."""
+        if self.objects.get(obj) != arm:
+            raise LawViolation(f"{arm} must take {obj} before attaching it")
+        if arm in self.busy:
+            raise LawViolation(f"{arm} is moving")
+        t = self.tethers[arm]
+        new = Tether(t.path, sweeper(t.path))
+        held = {o: r for o, r in self.held[arm].items() if o != obj}     # now part of the geometry
+        res = self.res.with_region(arm, join_all(self.domain, [new.region()] + list(held.values())))
+        self.res, self.tethers[arm] = res, new
+        self.held[arm] = {**held, obj: None}
+        self.arms[arm].sweeper = sweeper
+        self.home_regions[arm] = sweeper.point(self.arms[arm].home)
+        for r in self.queue:
+            if r.arm == arm:
+                r.claim, r.tried = None, None
+        self._maintained.discard(id(t))
+        self.events.append(("attach", arm, obj))
+
+    def detach(self, arm, obj, sweeper, placed):
+        """The arm let go of `obj`, which now rests in `placed` (cell frame);
+        `sweeper` describes the arm without it. The tether is re-swept with the
+        smaller geometry -- but the arm stays responsible for `placed` until
+        it has provably left it (release happens in maintenance)."""
+        if self.held.get(arm, {}).get(obj, 0) is not None:
+            raise LawViolation(f"{arm} does not carry {obj}")
+        t = self.tethers[arm]
+        new = Tether(t.path, sweeper(t.path))
+        self.held[arm][obj] = placed
+        self.tethers[arm] = new
+        self.arms[arm].sweeper = sweeper
+        self.home_regions[arm] = sweeper.point(self.arms[arm].home)
+        # g ⊆ g' gives sweep_g ⊆ sweep_g'; `placed` lies inside the old last
+        # segment's sweep: a shrink (lemma 1) -- shrunk() would raise otherwise
+        self.res = self.res.shrunk(arm, self._region_of(arm))
+        self.events.append(("detach", arm, obj))
+
+    def _try_release(self, arm):
+        """Hand placed objects back to their own owner once the arm's region
+        (tether + other held things) is provably apart from them."""
+        for obj, placed in list(self.held.get(arm, {}).items()):
+            if placed is None:
+                continue
+            rest_held = [r for o, r in self.held[arm].items() if o != obj and r is not None]
+            rest = join_all(self.domain, [self.tethers[arm].region()] + rest_held)
+            try:
+                self.res = self.res.split(arm, rest, OBJ + obj, placed)
+            except Conflict:
+                continue
+            del self.held[arm][obj]
+            self.objects[obj] = OBJ + obj
+            self.events.append(("release", arm, obj))
 
     # ---- rules ----------------------------------------------------------------------
 
@@ -266,6 +361,9 @@ class Cell:
         candidate is computed in the background and only verified and
         installed here (it must still be this arm's tether, stay clear of
         every waiting claim, and be compatible)."""
+        for n in self.arms:
+            if n not in self.busy and self.held.get(n):
+                self._try_release(n)
         if not self.tighten:
             return
         if self._maint_job is not None:
@@ -362,7 +460,8 @@ class Cell:
             return True
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
-        homes = join_all(self.domain, [r for o, r in self.home_regions.items() if o != n] + [self.env])
+        homes = join_all(self.domain, [r for o, r in self.home_regions.items() if o != n] + [self.env]
+                         + self._object_regions(except_arm=n))
         path = arm.planner(here, req.goal, homes)
         if path is not None:
             swept = arm.sweeper(path)
@@ -378,8 +477,8 @@ class Cell:
     def _yield_for(self, arm, claim_region):
         out = []
         for j in self.res.blockers(arm, claim_region):
-            if j == ENV:
-                raise LawViolation("a claim was verified against the environment")
+            if j == ENV or str(j).startswith(OBJ):
+                raise LawViolation("a claim was verified against the environment and the objects")
             if j in self.busy:
                 continue                                 # finishes first, then yields
             if self._contract(j, avoid=claim_region):    # a yield without moving
@@ -435,7 +534,7 @@ class Cell:
         if not self.domain.separated(reg, claims):          # never into space promised to a waiting request
             return False
         try:
-            self.res = self.res.with_region(n, reg)
+            self.res = self.res.with_region(n, self._region_of(n, new))
         except Conflict:
             return False
         self.tethers[n] = new
@@ -463,7 +562,7 @@ class Cell:
         if not self.domain.separated(new.region(), claims):
             return
         try:
-            self.res = self.res.with_region(n, new.region())
+            self.res = self.res.with_region(n, self._region_of(n, new))
         except Conflict:
             return
         self.tethers[n] = new
