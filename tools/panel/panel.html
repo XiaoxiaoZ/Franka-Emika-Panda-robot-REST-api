@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Franka 控制面板</title>
+<style>
+:root { --bg:#f5f6f8; --card:#fff; --fg:#1d2330; --mut:#6b7385; --line:#e1e4ea; --ok:#1f9d55; --warn:#c77700;
+        --bad:#d33a2c; --acc:#2563eb; --chip:#eef1f6; }
+@media (prefers-color-scheme: dark) { :root { --bg:#14171c; --card:#1d2129; --fg:#e6e9ef; --mut:#9aa3b2; --line:#2c323d;
+        --chip:#262b35; } }
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; background:var(--bg); color:var(--fg); }
+header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:12px 16px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:2; }
+h1 { font-size:17px; margin:0 8px 0 0; }
+.pill { padding:3px 10px; border-radius:999px; background:var(--chip); font-size:12.5px; white-space:nowrap; }
+.pill.ok { background:color-mix(in srgb, var(--ok) 18%, transparent); color:var(--ok); }
+.pill.bad { background:color-mix(in srgb, var(--bad) 18%, transparent); color:var(--bad); }
+.pill.warn { background:color-mix(in srgb, var(--warn) 20%, transparent); color:var(--warn); }
+main { display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap:14px; padding:14px 16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; min-width:0; }
+.card h2 { font-size:14px; margin:0 0 10px; color:var(--mut); font-weight:600; }
+.wide { grid-column: 1 / -1; }
+button { font:inherit; padding:6px 12px; border-radius:7px; border:1px solid var(--line); background:var(--chip); color:var(--fg); cursor:pointer; }
+button:hover { border-color:var(--acc); }
+button:disabled { opacity:.45; cursor:default; }
+button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+button.danger { background:var(--bad); border-color:var(--bad); color:#fff; }
+button.big { padding:10px 18px; font-size:15px; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+.proc { border-top:1px solid var(--line); padding:8px 0; }
+.proc:first-of-type { border-top:none; }
+.name { font-weight:600; min-width:150px; }
+.mut { color:var(--mut); font-size:12.5px; }
+.stop-btn { width:100%; padding:16px; font-size:18px; font-weight:700; letter-spacing:2px; }
+table { border-collapse:collapse; width:100%; font-variant-numeric: tabular-nums; }
+td, th { padding:3px 6px; text-align:left; border-bottom:1px solid var(--line); font-size:13px; }
+.bar { height:6px; background:var(--chip); border-radius:4px; overflow:hidden; min-width:60px; }
+.bar > i { display:block; height:100%; background:var(--ok); }
+pre { margin:0; max-height:360px; overflow:auto; background:#0f1217; color:#d6dbe4; padding:10px; border-radius:8px; font:12px/1.4 ui-monospace, Menlo, Consolas, monospace; white-space:pre-wrap; word-break:break-all; }
+.tabs button { border-radius:7px 7px 0 0; }
+.tabs button.on { background:var(--acc); color:#fff; border-color:var(--acc); }
+img.cam { width:100%; border-radius:8px; background:#000; min-height:120px; }
+iframe { width:100%; height:640px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+.ev { font-size:12.5px; max-height:180px; overflow:auto; }
+.ev div { padding:2px 0; border-bottom:1px dashed var(--line); }
+select { font:inherit; padding:5px 8px; border-radius:7px; border:1px solid var(--line); background:var(--chip); color:var(--fg); }
+@media (max-width: 420px) { main { padding:10px; grid-template-columns: 1fr; } .name { min-width:auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Franka 控制面板</h1>
+  <span id="p-master" class="pill">ROS</span>
+  <span id="p-ctrl" class="pill">机器人控制</span>
+  <span id="p-mg" class="pill">MoveIt</span>
+  <span id="p-srv" class="pill">API 服务器</span>
+  <span id="p-mode" class="pill">机器人状态</span>
+  <span id="p-busy" class="pill warn" style="display:none"></span>
+  <span id="p-root" class="pill bad" style="display:none">未以 root 运行：无法启停真机进程</span>
+</header>
+<main>
+  <section class="card">
+    <h2>一键操作</h2>
+    <div class="row">
+      <button class="primary big" onclick="act('all','start')">全部启动</button>
+      <button class="big" onclick="confirmAct('全部停止？机器人控制会断开。','all','stop')">全部停止</button>
+    </div>
+    <div class="row">
+      <span>模式</span>
+      <select id="mode" onchange="setMode(this.value)">
+        <option value="real">真机</option><option value="sim">仿真（demo.launch）</option>
+      </select>
+      <span class="mut" id="ip"></span>
+    </div>
+    <div class="mut">全部启动：先起机器人控制和 MoveIt，等 MoveIt 就绪后再起 API 服务器。全部停止的顺序相反。</div>
+  </section>
+
+  <section class="card">
+    <h2>机器人</h2>
+    <button class="danger stop-btn" onclick="robot('stop')">STOP 停止运动</button>
+    <div class="row" style="margin-top:10px">
+      <button onclick="robot('recover')">错误恢复</button>
+      <button onclick="robot('gripper_homing')">夹爪回零</button>
+      <a id="ui-link" target="_blank"><button>打开控制页 /ui</button></a>
+      <a id="help-link" target="_blank"><button>接口说明 /help</button></a>
+    </div>
+    <div class="mut" id="robot-msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>进程</h2>
+    <div id="procs"></div>
+  </section>
+
+  <section class="card">
+    <h2>端口</h2>
+    <div id="ports"></div>
+  </section>
+
+  <section class="card">
+    <h2>关节</h2>
+    <table><thead><tr><th>关节</th><th>角度 (°)</th><th>距限位</th><th></th></tr></thead><tbody id="joints"></tbody></table>
+    <div class="mut" id="gripper"></div>
+  </section>
+
+  <section class="card">
+    <h2>相机</h2>
+    <div class="row">
+      <button id="cam-btn" onclick="toggleCam()">打开画面</button>
+      <span class="mut" id="cam-info"></span>
+    </div>
+    <img id="cam" class="cam" alt="" style="display:none">
+  </section>
+
+  <section class="card wide">
+    <h2>日志</h2>
+    <div class="row tabs" id="tabs">
+      <button data-n="robot" class="on">机器人控制 + MoveIt</button>
+      <button data-n="server">API 服务器</button>
+      <button data-n="rviz">RViz</button>
+      <label class="mut"><input type="checkbox" id="prev"> 上一次运行</label>
+      <label class="mut"><input type="checkbox" id="follow" checked> 自动滚动</label>
+    </div>
+    <pre id="log"></pre>
+  </section>
+
+  <section class="card wide">
+    <h2>控制页 /ui</h2>
+    <div class="row"><button onclick="toggleUi()" id="ui-btn">在这里显示</button><span class="mut">也可以点上面的“打开控制页”在新标签页里用。</span></div>
+    <iframe id="ui" style="display:none"></iframe>
+  </section>
+
+  <section class="card wide">
+    <h2>面板记录</h2>
+    <div class="ev" id="events"></div>
+  </section>
+</main>
+<script>
+let S = null, logName = "robot", camOn = false;
+const $ = id => document.getElementById(id);
+const STATE_TXT = {running:"运行中", stopped:"已停止", external:"运行中（非面板启动）"};
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let j = null; try { j = await r.json(); } catch (e) {}
+  return {ok: r.ok, status: r.status, body: j};
+}
+async function act(name, action) {
+  const r = await api(`/api/${name}/${action}`, {method:"POST"});
+  if (!r.ok) alert(r.body && r.body.error === "busy" ? `正在执行：${r.body.busy}` : `失败：${JSON.stringify(r.body)}`);
+  refresh();
+}
+function confirmAct(msg, name, action) { if (confirm(msg)) act(name, action); }
+async function setMode(m) {
+  const r = await api("/api/mode", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mode:m})});
+  if (!r.ok) { alert(r.body.error === "stop the robot stack first" ? "请先停止机器人控制，再切换模式" : r.body.error); }
+  refresh();
+}
+async function freePort(p) {
+  if (!confirm(`结束所有占用端口 ${p} 的进程？`)) return;
+  await api(`/api/port/${p}/free`, {method:"POST"}); refresh();
+}
+async function robot(what) {
+  $("robot-msg").textContent = "…";
+  const r = await api(`/api/robot/${what}`, {method:"POST"});
+  $("robot-msg").textContent = r.ok ? `${what}: ${r.body && (r.body.msg || r.body.status || "ok")}`
+                                    : `${what}: ${r.body && (r.body.msg || r.body.error) || r.status}`;
+}
+function pill(el, ok, txt, warn) { el.className = "pill " + (ok ? "ok" : (warn ? "warn" : "bad")); el.textContent = txt; }
+
+function renderProcs() {
+  const box = $("procs"); box.innerHTML = "";
+  for (const [n, p] of Object.entries(S.procs)) {
+    const d = document.createElement("div"); d.className = "proc";
+    const ext = p.external_pids.length ? ` · 外部 PID ${p.external_pids.join(", ")}` : "";
+    const up = p.uptime_s != null ? ` · ${fmt(p.uptime_s)}` : "";
+    const last = p.state === "stopped" && p.last_exit != null ? ` · 上次退出码 ${p.last_exit}` : "";
+    const run = p.state !== "stopped";
+    d.innerHTML = `<div class="row"><span class="name">${p.label}</span>
+      <span class="pill ${run ? "ok" : ""}">${STATE_TXT[p.state]}</span>
+      <span class="mut">${p.pid ? "PID " + p.pid : ""}${up}${ext}${last}</span></div>
+      <div class="row">
+        <button ${run || S.busy ? "disabled" : ""} onclick="act('${n}','start')">启动</button>
+        <button ${!run || S.busy ? "disabled" : ""} onclick="confirmAct('停止${p.label}？','${n}','stop')">停止</button>
+        <button ${S.busy ? "disabled" : ""} onclick="act('${n}','restart')">重启</button>
+      </div>`;
+    box.appendChild(d);
+  }
+}
+function renderPorts() {
+  const box = $("ports"); box.innerHTML = "";
+  for (const [port, owners] of Object.entries(S.ports)) {
+    const what = +port === S.master_port ? "ROS master" : "API 服务器";
+    const d = document.createElement("div"); d.className = "proc";
+    const mine = owners.length && owners.every(o => o.panel);
+    d.innerHTML = `<div class="row"><span class="name">${port}（${what}）</span>
+      <span class="pill ${!owners.length || mine ? "ok" : "warn"}">${!owners.length ? "空闲" : (mine ? "面板启动的进程在用" : "被占用")}</span>
+      ${owners.length ? `<button ${S.busy ? "disabled" : ""} onclick="freePort(${port})">释放端口</button>` : ""}</div>
+      ${owners.map(o => `<div class="mut">PID ${o.pid}${o.panel ? "（面板启动）" : "（非面板启动）"} · ${o.user || ""} · ${o.etime || ""} · ${esc(o.cmd || "")}</div>`).join("")}`;
+    box.appendChild(d);
+  }
+}
+function esc(s) { return s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function fmt(s) { const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return h ? `${h}时${m}分` : (m ? `${m}分${x}秒` : `${x}秒`); }
+
+async function refresh() {
+  const r = await api("/api/status");
+  if (!r.ok) return;
+  S = r.body;
+  pill($("p-master"), S.ros.master, S.ros.master ? "ROS 正常" : "ROS 未运行");
+  pill($("p-ctrl"), S.ros.franka_control, S.ros.franka_control ? "机器人控制 正常" : (S.mode === "sim" ? "机器人控制（仿真无）" : "机器人控制 未运行"), S.mode === "sim");
+  pill($("p-mg"), S.ros.move_group, S.ros.move_group ? "MoveIt 正常" : "MoveIt 未运行");
+  pill($("p-srv"), !!S.server, S.server ? "API 服务器 正常" : "API 服务器 未响应");
+  const rm = S.ros.robot_mode;
+  if (S.mode === "sim") pill($("p-mode"), false, "仿真：无机器人状态", true);
+  else pill($("p-mode"), rm === 1 || rm === 2, rm == null ? "机器人状态 未知" : `机器人：${S.ros.robot_mode_text}`, rm === 3 || rm === 6);
+  $("p-busy").style.display = S.busy ? "" : "none"; $("p-busy").textContent = S.busy ? `正在执行：${S.busy}` : "";
+  $("p-root").style.display = S.root ? "none" : "";
+  $("mode").value = S.mode; $("mode").disabled = S.procs.robot.state !== "stopped";
+  $("ip").textContent = S.mode === "real" ? `机器人 IP ${S.robot_ip}` : "不连接真机";
+  $("ui-link").href = S.server_url + "/ui"; $("help-link").href = S.server_url + "/help";
+  renderProcs(); renderPorts();
+  $("events").innerHTML = S.events.slice().reverse().map(e => `<div><span class="mut">${e.t}</span> ${esc(e.msg)}</div>`).join("");
+}
+async function refreshJoints() {
+  if (!S || !S.server) { $("joints").innerHTML = `<tr><td colspan=4 class="mut">API 服务器未响应</td></tr>`; return; }
+  const r = await api("/api/robot/joints");
+  if (!r.ok || !r.body || !r.body.joints) return;
+  $("joints").innerHTML = r.body.joints.map(j => {
+    const span = (j.limit_hi_rad - j.limit_lo_rad) / 2, mr = j.to_limit_rad;
+    const m = Math.max(0, Math.min(1, mr / span));
+    const col = mr < 0.05 ? "var(--bad)" : (mr < 0.2 ? "var(--warn)" : "var(--ok)");
+    return `<tr><td>${j.name.replace("panda_","")}</td><td>${j.position_deg.toFixed(1)}</td>
+      <td>${mr.toFixed(3)} rad</td>
+      <td><div class="bar"><i style="width:${(m*100).toFixed(0)}%;background:${col}"></i></div></td></tr>`;
+  }).join("");
+  const g = r.body.gripper_width_m;
+  $("gripper").textContent = g != null ? `夹爪开口 ${(g*1000).toFixed(1)} mm` : "";
+}
+function toggleCam() {
+  camOn = !camOn;
+  $("cam").style.display = camOn ? "" : "none";
+  $("cam").src = camOn ? S.server_url + "/camera/stream?t=" + Date.now() : "";
+  $("cam-btn").textContent = camOn ? "关闭画面" : "打开画面";
+  if (camOn) api("/api/robot/camera_info").then(r => { $("cam-info").textContent = r.ok && r.body ?
+      `${r.body.serial || ""} ${r.body.width || ""}×${r.body.height || ""}` : "相机不可用"; });
+}
+function toggleUi() {
+  const f = $("ui"), on = f.style.display === "none";
+  f.style.display = on ? "" : "none"; if (on) f.src = S.server_url + "/ui";
+  $("ui-btn").textContent = on ? "收起" : "在这里显示";
+}
+async function refreshLog() {
+  const r = await fetch(`/api/log/${logName}?lines=400${$("prev").checked ? "&prev=1" : ""}`);
+  const t = await r.text(), pre = $("log");
+  const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  if (pre.textContent !== t) { pre.textContent = t || "（还没有日志）"; if ($("follow").checked && atBottom) pre.scrollTop = pre.scrollHeight; }
+}
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#tabs button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on"); logName = b.dataset.n; $("log").textContent = ""; refreshLog().then(() => $("log").scrollTop = 1e9);
+});
+refresh(); refreshLog();
+setInterval(refresh, 1000); setInterval(refreshLog, 2000); setInterval(refreshJoints, 1000);
+</script>
+</body>
+</html>

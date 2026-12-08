@@ -4,6 +4,8 @@ A Flask-based RESTful API for controlling the Franka Emika Panda robot via ROS +
 
 ## Features
 
+- **Control panel** — `sudo tools/panel/start_panel.sh`, then open `http://<host>:5050`: start/stop the robot stack (franka_control + MoveIt) and the API server in the right order, free stuck ports, live logs, joints, camera, `/ui`, RViz, real/sim mode ([tools/panel/README.md](tools/panel/README.md))
+
 - **Robot Control** — gripper width, force-based grasp, Cartesian paths, joint-space paths, emergency stop, error recovery
 - **EE force/torque sensing** — real-time `F_ext` force + torque, RViz arrows, tare, and pose-dependent residual compensation
 - **Payload identification** — multi-pose estimate of a grasped object's mass and CoM
