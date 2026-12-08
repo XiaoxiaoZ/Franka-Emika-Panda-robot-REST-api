@@ -102,6 +102,11 @@ class HttpArm:
         self.links = {l: [(np.array(p["points"], float), float(p["radius"]), p["kind"]) for p in ps]
                       for l, ps in m["links"].items()}
 
+    def reload_model(self):
+        """After an attach/detach the arm's geometry (and its hash) changed."""
+        self._load_model()
+        return self.model_hash
+
     def geometry_batch(self, Q):
         out = []
         Q = [list(map(float, q)) for q in Q]

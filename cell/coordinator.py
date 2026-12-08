@@ -98,7 +98,7 @@ class Motion:
 
 class Cell:
     def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False, objects=None,
-                 contact_margin=0.03):
+                 contact_margin=0.03, claim_attempts=1):
         self.domain, self.tighten, self.parallel = domain, tighten, parallel_planning
         self._pool = None
         if parallel_planning:
@@ -115,9 +115,13 @@ class Cell:
         self.scene = {}                                  # ns -> {"version", "new", "acks", "pending"}
         self.stranded = set()                            # arms whose tether no longer reaches home
         self.quarantined = {}                            # arm -> scene owners it is too close to (frozen)
+        self.pinned = set()                              # arms in a critical step: never asked to yield
+        self._pending_starts = []                        # motions decided outside tick(), handed out by it
         self.objects = {}                                # object -> arm that took it, or None
         self.patches = {}                                # object -> [(contact owner, support owner)]
+        self.put_down = set()                            # objects detached, waiting to be released
         self.contact_margin = contact_margin
+        self.claim_attempts = claim_attempts           # a randomized planner may fail by chance
         self._patch_seq = 0
         self.carrying = {}                               # arm -> object attached to it
         owned = {**self.home_regions, ENV: self.env}
@@ -158,7 +162,7 @@ class Cell:
         In parallel mode planning runs in the background: a request whose
         plan is not ready is simply skipped this tick (pending, not blocked).
         When nothing starts, idle arms' tethers are contracted (maintenance)."""
-        started = []
+        started, self._pending_starts = list(self._pending_starts), []
         self._admit()
         if self.parallel:
             self._speculate()
@@ -366,6 +370,23 @@ class Cell:
         self._strand(a)
         return False
 
+    def pin(self, arm):
+        """The arm is in a step it must not be pulled out of (e.g. between
+        reaching a grasp and attaching the part). Like a stranded arm it then
+        counts as a static obstacle for other requests' claims and is never
+        asked to yield -- the no-deadlock argument holds as long as pins are
+        temporary."""
+        self.pinned.add(arm)
+        for r in self.queue:
+            if r.arm != arm:
+                r.claim = None                        # claims assumed it could yield
+
+    def unpin(self, arm):
+        self.pinned.discard(arm)
+        for r in self.queue:
+            r.claim = None
+        self._retry_deferred()                        # fewer obstacles: try again
+
     def _strand(self, a):
         from .sweep import Path
         arm, t = self.arms[a], self.tethers[a]
@@ -501,7 +522,8 @@ class Cell:
         new = Tether(t.path, sweeper(t.path))
         try:
             res = res.with_region(arm, new.region())
-        except Conflict:
+        except Conflict as first:
+            self._yield_for_attach(arm, first.blockers, new.region())
             # Carrying the part back along the old tether would hit something
             # (e.g. the approach was not vertical): plan a new way home WITH the
             # part, like a re-tether after a scan; still checked.
@@ -520,6 +542,23 @@ class Cell:
             self.arms[arm].planner = planner
         self.events.append(("attach", arm, obj))
 
+    def _yield_for_attach(self, arm, blockers, region):
+        """An attach is a growth like a grant, so idle arms in its way retract
+        along their tethers until clear of it (handed to the driver by the
+        next tick()). It jumps the ticket queue -- a short, deliberate
+        exception: the attaching arm is pinned with the part in its hand."""
+        for j in blockers:
+            if j not in self.arms or j in self.busy or j in self.pinned or j in self.stranded:
+                continue
+            k = self.tethers[j].longest_prefix_separated(self.domain, region)
+            if k is None or k == self.tethers[j].path.n_segments:
+                continue
+            tether, back = self.tethers[j].retract_to(k)
+            m = Motion(j, back, "retract", tether=tether)
+            self.busy[j] = m
+            self._pending_starts.append(m)
+            self.events.append(("yield", j, arm, k))
+
     def detach(self, arm, obj, sweeper, placed, planner=None):
         """The arm let go of the part, which now rests in `placed` (cell
         frame); `sweeper` describes the arm without it. Both steps are free:
@@ -536,6 +575,7 @@ class Cell:
         self.res = self.res.shrunk(arm, new.region())
         self.tethers[arm] = new
         del self.carrying[arm]
+        self.put_down.add(obj)
         self._new_geometry(arm, sweeper)
         if planner is not None:
             self.arms[arm].planner = planner
@@ -546,7 +586,7 @@ class Cell:
         patch) -- one pair each -- and coalesce the patches back into their
         supports (free: same interferers again)."""
         for obj, holder in self.objects.items():
-            if holder != arm or self.carrying.get(arm) == obj:
+            if holder != arm or obj not in self.put_down:     # only parts it has put down
                 continue
             pairs = [OBJ + obj] + [pt for pt, _ in self.patches.get(obj, [])]
             res = self.res
@@ -559,7 +599,19 @@ class Cell:
                 res = res.coalesce(support, pt)
             self.res = res
             self.objects[obj] = None
+            self.put_down.discard(obj)
             self.events.append(("release", arm, obj))
+
+    def untake(self, arm, obj):
+        """Give up a part that was taken but not attached: release it now
+        (restores checked; Conflict if the arm is still too close)."""
+        if self.objects.get(obj) != arm or self.carrying.get(arm) == obj:
+            raise LawViolation(f"{arm} cannot untake {obj}")
+        self.put_down.add(obj)
+        self._try_release(arm)
+        if self.objects.get(obj) is not None:
+            self.put_down.discard(obj)
+            raise Conflict(OBJ + obj, [arm])
 
     def _new_geometry(self, arm, sweeper):
         self.arms[arm].sweeper = sweeper
@@ -612,7 +664,7 @@ class Cell:
         installed here (it must still be this arm's tether, stay clear of
         every waiting claim, and be compatible)."""
         for n in self.arms:
-            if n not in self.busy and n in self.objects.values():
+            if n not in self.busy and any(self.objects.get(o) == n for o in self.put_down):
                 self._try_release(n)
         for n, owners in list(self.quarantined.items()):
             for o in list(owners):
@@ -728,15 +780,16 @@ class Cell:
             return True
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
-        homes = join_all(self.domain, [(self.res[o] if o in self.stranded else r)
+        homes = join_all(self.domain, [(self.res[o] if (o in self.stranded or o in self.pinned) else r)
                                        for o, r in self.home_regions.items() if o != n]
                          + self._object_regions(n))
-        path = arm.planner(here, req.goal, homes)
-        if path is not None:
-            swept = arm.sweeper(path)
-            if self.domain.separated(swept.region(), homes):
-                req.claim = (path, swept)
-                return True
+        for _ in range(self.claim_attempts):
+            path = arm.planner(here, req.goal, homes)
+            if path is not None:
+                swept = arm.sweeper(path)
+                if self.domain.separated(swept.region(), homes):
+                    req.claim = (path, swept)
+                    return True
         req.status = "infeasible"                        # not reachable even with everyone home
         self.queue.remove(req)
         self.deferred.append(req)
@@ -750,7 +803,7 @@ class Cell:
                 raise LawViolation("a claim was verified against the environment and the objects")
             if j in self.busy:
                 continue                                 # finishes first, then yields
-            if j in self.stranded:                       # claimed before it was stranded: claim again
+            if j in self.stranded or j in self.pinned:  # claimed before it was stranded/pinned: claim again
                 self._requeue_claims()
                 return out
             if self._contract(j, avoid=claim_region):    # a yield without moving
