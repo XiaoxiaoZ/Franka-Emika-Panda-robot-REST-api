@@ -11,7 +11,7 @@ import numpy as np
 import _path  # noqa: F401
 from cell import region as rg
 from cell.algebra import Conflict, LawViolation, MetricDomain
-from cell.coordinator import OBJ, Arm, Cell
+from cell.coordinator import CONTACT, ENV, OBJ, Arm, Cell
 from toy import PlanarArm, make_planner, make_sweeper, mount, true_min_distance
 
 DELTA, H = 0.02, 0.05
@@ -201,6 +201,93 @@ class TestOwnershipAlgebra(unittest.TestCase):
                 self.assertTrue(k.compatible())              # restoring checks exactly that pair
             except Conflict:
                 self.assertFalse(self.D.separated(h[a], h[b]))
+
+
+def table_under(part, extra=0.12):
+    """A 4 cm thick table whose top touches the part's lowest point."""
+    P = part.pieces[0].points
+    ylow = P[:, 1].min() - part.pieces[0].radius
+    x0, x1 = P[:, 0].min() - extra, P[:, 0].max() + extra
+    return rg.box([x1 - x0, 0.04, 0.04], t=[(x0 + x1) / 2, ylow - 0.02, 0])
+
+
+class TestPickFromTable(unittest.TestCase):
+    """Top grasp of a part resting on a table, placed on another table, with
+    vertical approach and retreat. The contact patches let A -- and the part
+    it carries -- get within delta of the tables right under the part; B keeps
+    delta from the tables everywhere; the patches coalesce back afterwards."""
+
+    def test_contact_patches(self):
+        rng = np.random.default_rng(4)
+        D = MetricDomain(DELTA)
+        toy, held = PlanarArm(), PlanarArm().with_tool(TOOL)
+        mA, mB = mount(-0.55, 0, 0), mount(0.55, 0, math.pi)
+        home = (math.pi, 0, 0)
+        # hand positions in A's base frame; last link pointing down
+        grasp_xy, place_xy, up = (0.55, -0.10), (0.35, 0.15), 0.12
+        q = {k: toy.ik_down(x, y, elbow=-1) for k, (x, y) in {"grasp": grasp_xy, "pre_grasp": (grasp_xy[0], grasp_xy[1] + up),
+                                                    "place": place_xy, "pre_place": (place_xy[0], place_xy[1] + up)}.items()}
+        self.assertTrue(all(v is not None for v in q.values()))
+        part = held.tool_region(q["grasp"]).transformed(*mA)
+        placed = held.tool_region(q["place"]).transformed(*mA)
+        tables = rg.Region([table_under(part), table_under(placed)])
+        HA = 0.02                                     # finer sampling for the arm working near the tables
+        swA, swB, swH = make_sweeper(toy, mA, h=HA), make_sweeper(toy, mB, h=H), make_sweeper(held, mA, h=HA)
+        plA, plH = make_planner(swA, D, rng, tries=150), make_planner(swH, D, rng, tries=150)
+        arms = [Arm("A", home, swA, plA, path_ok=lambda p, o: True),
+                Arm("B", home, swB, make_planner(swB, D, rng, tries=100), path_ok=lambda p, o: True)]
+        cell = Cell(D, arms, env=tables, objects={"part": part}, contact_margin=0.06)
+        models = {"A": [toy, mA], "B": [toy, mB]}
+        drv = Driver(self, cell, models, obj_at=part)
+        min_B_table = [math.inf]
+        orig_step = drv.step
+
+        def step():
+            orig_step()
+            d = true_min_distance(drv.geo("B"), tables)
+            min_B_table[0] = min(min_B_table[0], d)
+            self.assertGreaterEqual(d, DELTA - 1e-9, "B too close to a table")
+            # A never PENETRATES a table (touching inside a patch is allowed)
+            self.assertGreaterEqual(true_min_distance(drv.geo("A"), tables), 0.0)
+        drv.step = step
+        reqB = [cell.request("B", rng.uniform(-math.pi * .8, math.pi * .8, 3)) for _ in range(4)]
+
+        def go(name):
+            r = cell.request("A", q[name])
+            drv.run_until(lambda: r.status in ("done", "infeasible"))
+            self.assertEqual(r.status, "done", name)
+
+        cell.take("A", "part")
+        self.assertTrue(any(str(o).startswith(CONTACT) for o in cell.res.owners()))
+        go("pre_grasp")
+        go("grasp")
+        for _ in range(500):
+            try:
+                cell.attach("A", "part", swH, planner=plH)      # the part touches the table: patch
+                break
+            except Conflict:
+                drv.step()
+        else:
+            self.fail("could not attach")
+        drv.obj_at, models["A"][0] = ("carried", "A"), held
+        go("pre_grasp")                                          # lift vertically
+        cell.prepare_place("A", "part", placed)
+        go("pre_place")
+        go("place")
+        cell.detach("A", "part", swA, placed, planner=plA)
+        drv.obj_at, models["A"][0] = placed, toy
+        go("pre_place")
+        r = cell.request("A", home)
+        drv.run_until(lambda: r.status == "done" and all(x.status in ("done", "infeasible") for x in reqB)
+                      and cell.objects["part"] is None)
+        kinds = [e[0] for e in cell.events]
+        self.assertEqual(kinds.count("carve"), 2)
+        self.assertIn("release", kinds)
+        self.assertFalse(any(str(o).startswith(CONTACT) for o in cell.res.owners()))   # coalesced back
+        self.assertFalse(cell.res.exempt)                                               # no exemptions left
+        print(f"\n  pick from table: B {sum(x.status == 'done' for x in reqB)}/{len(reqB)} done, "
+              f"min B-table {min_B_table[0] * 1000:.0f} mm, events "
+              f"{[k for k in kinds if k in ('take', 'carve', 'attach', 'retether', 'detach', 'release', 'yield')]}")
 
 
 if __name__ == "__main__":

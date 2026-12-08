@@ -204,6 +204,34 @@ class Reservations:
             raise Conflict(b, [a])
         return self._new(exempt=self.exempt - {pair})
 
+    def partition(self, owner, keep, new_owner, part):
+        """Split `owner`'s region into `keep` (stays) and `part` (a new owner
+        with the same interferers -- no exemptions yet). The caller claims
+        keep ∪ part = the old region. Free: every interferer was apart from
+        the whole, hence (join law) from each piece; and `owner` and
+        `new_owner` must interfere with nobody but the same owners (callers
+        use it for static owners, which never interfere with each other)."""
+        if new_owner in self._m:
+            raise KeyError(f"{new_owner} exists")
+        if self.interferes(owner, new_owner):
+            raise LawViolation("partition is for owners that do not interfere with each other")
+        m = dict(self._m)
+        m[owner], m[new_owner] = keep, part
+        return self._new(m)
+
+    def coalesce(self, into, frm):
+        """Inverse of partition: `frm` rejoins `into`. Free when both have the
+        same interferers (no exemption touches either): every interferer is
+        apart from both, hence from their union."""
+        ex_into = {p for p in self.exempt if into in p}
+        ex_frm = {p for p in self.exempt if frm in p}
+        if ex_into or ex_frm or self.interferes(into, frm):
+            raise LawViolation(f"cannot coalesce {frm} into {into}: exemptions {ex_into | ex_frm}")
+        m = dict(self._m)
+        r = m.pop(frm)
+        m[into] = self.domain.join(m[into], r)
+        return self._new(m)
+
     def without(self, owner):
         m = dict(self._m)
         m.pop(owner, None)

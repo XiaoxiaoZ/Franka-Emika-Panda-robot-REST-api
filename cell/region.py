@@ -449,3 +449,52 @@ def region_voxels(region, voxel):
 def volume_estimate(region, voxel=0.05):
     """Volume of the voxel cover (m^3): an over-estimate used to compare sizes."""
     return float(region_voxels(region, voxel).size) * voxel ** 3
+
+
+
+# ---- carving a contact patch out of a support -------------------------------------------
+
+def box_frame(p):
+    """(centre, unit axes (3x3, columns), half sizes) of a piece built by box()."""
+    P = p.points
+    e = np.stack([P[4] - P[0], P[2] - P[0], P[1] - P[0]], axis=1)     # x, y, z edges
+    L = np.linalg.norm(e, axis=0)
+    return P.mean(axis=0), e / np.where(L > 0, L, 1), L / 2
+
+
+def carve(piece, around, margin):
+    """Split a support piece into (rest pieces, patch piece) such that their
+    union is exactly the piece: the patch is the part of the box under
+    `around` (its extent along the box's two longest axes, grown by
+    `margin`), full thickness along the third. Boxes are cut into up to 9
+    boxes; any other kind of piece cannot be cut -- the whole piece becomes
+    the patch (a coarser exemption, still sound)."""
+    if piece.kind != "box" or len(piece.points) != 8:
+        return [], piece
+    c, A, h = box_frame(piece)
+    i, j = np.argsort(h)[-2:]                     # the two longest axes = the support surface
+    k = 3 - i - j
+    pts = np.vstack([q.points for q in around.pieces])
+    rad = max(q.radius for q in around.pieces)
+    lo = [max(-h[a], float(((pts - c) @ A[:, a]).min()) - rad - margin) for a in (i, j)]
+    hi = [min(h[a], float(((pts - c) @ A[:, a]).max()) + rad + margin) for a in (i, j)]
+    if lo[0] >= hi[0] or lo[1] >= hi[1]:
+        return [piece], None                      # `around` is not above this piece
+    cuts = [[-h[i], lo[0], hi[0], h[i]], [-h[j], lo[1], hi[1], h[j]]]
+    rest, patch = [], None
+    for u in range(3):
+        for v in range(3):
+            a0, a1 = cuts[0][u], cuts[0][u + 1]
+            b0, b1 = cuts[1][v], cuts[1][v + 1]
+            if a1 - a0 <= 1e-9 or b1 - b0 <= 1e-9:
+                continue
+            size = np.zeros(3)
+            size[[i, j, k]] = [a1 - a0, b1 - b0, 2 * h[k]]
+            off = np.zeros(3)
+            off[[i, j]] = [(a0 + a1) / 2, (b0 + b1) / 2]
+            b = box(size, R=A, t=c + A @ off, r=piece.radius)
+            if u == 1 and v == 1:
+                patch = b
+            else:
+                rest.append(b)
+    return rest, patch

@@ -50,6 +50,7 @@ from .sweep import Tether
 ENV = "env"
 OBJ = "obj:"
 SCENE = "scene:"
+CONTACT = "contact:"
 _PENDING = object()          # _try_grant: the plan is still being computed
 
 
@@ -96,7 +97,8 @@ class Motion:
 
 
 class Cell:
-    def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False, objects=None):
+    def __init__(self, domain, arms, env=None, tighten=True, parallel_planning=False, objects=None,
+                 contact_margin=0.03):
         self.domain, self.tighten, self.parallel = domain, tighten, parallel_planning
         self._pool = None
         if parallel_planning:
@@ -114,6 +116,9 @@ class Cell:
         self.stranded = set()                            # arms whose tether no longer reaches home
         self.quarantined = {}                            # arm -> scene owners it is too close to (frozen)
         self.objects = {}                                # object -> arm that took it, or None
+        self.patches = {}                                # object -> [(contact owner, support owner)]
+        self.contact_margin = contact_margin
+        self._patch_seq = 0
         self.carrying = {}                               # arm -> object attached to it
         owned = {**self.home_regions, ENV: self.env}
         for name, reg in (objects or {}).items():
@@ -438,9 +443,50 @@ class Cell:
             raise LawViolation(f"{obj} was taken by {self.objects[obj]}")
         self.res = self.res.relax(arm, OBJ + obj)
         self.objects[obj] = arm
+        self._carve_supports(arm, obj, self.res[OBJ + obj])
         self.events.append(("take", arm, obj))
 
-    def attach(self, arm, obj, sweeper):
+    def prepare_place(self, arm, obj, placed):
+        """Before carrying `obj` to where it will rest (`placed`): carve the
+        contact patch out of the support there and let the arm touch it."""
+        if self.objects.get(obj) != arm:
+            raise LawViolation(f"{arm} has not taken {obj}")
+        self._carve_supports(arm, obj, placed)
+
+    def _carve_supports(self, arm, obj, around):
+        """Contact with supports (table, bin floor) is inevitable when picking
+        or placing. Carve a patch -- the support right under the part, grown
+        by contact_margin -- out of every static support within reach of the
+        part (partition: free) and relax (arm ⋈ patch) (lemma 3: free). The
+        rest of the support still keeps every arm at delta. Inside the patch
+        and the part, collisions are the arm's own business: its scene holds
+        the exact world and allows only its fingers to touch the part."""
+        from . import region as rg
+        if not isinstance(around, rg.Region) or around.is_empty():
+            return
+        for owner in [o for o in self.res.owners() if o == ENV or str(o).startswith(SCENE)]:
+            reg = self.res[owner]
+            if reg.is_empty() or self.domain.separated(reg, around):
+                continue
+            keep, patch = [], []
+            for p in reg.pieces:
+                if self.domain.separated(rg.Region([p]), around):
+                    keep.append(p)
+                    continue
+                rest, pt = rg.carve(p, around, self.contact_margin)
+                keep += rest
+                if pt is not None:
+                    patch.append(pt)
+            if not patch:
+                continue
+            self._patch_seq += 1
+            name = f"{CONTACT}{obj}#{self._patch_seq}"
+            self.res = self.res.partition(owner, rg.Region(keep), name, rg.Region(patch))
+            self.res = self.res.relax(arm, name)
+            self.patches.setdefault(obj, []).append((name, owner))
+            self.events.append(("carve", arm, obj, owner))
+
+    def attach(self, arm, obj, sweeper, planner=None):
         """The arm's geometry now includes the part (`sweeper` describes it).
         The part leaves its resting place (its region -> ∅: a shrink, free)
         and travels with the arm: the whole tether is re-swept with the part
@@ -451,14 +497,30 @@ class Cell:
         if arm in self.busy:
             raise LawViolation(f"{arm} is moving")
         t = self.tethers[arm]
-        new = Tether(t.path, sweeper(t.path))
         res = self.res.shrunk(OBJ + obj, self.domain.empty())
-        res = res.with_region(arm, new.region())
+        new = Tether(t.path, sweeper(t.path))
+        try:
+            res = res.with_region(arm, new.region())
+        except Conflict:
+            # Carrying the part back along the old tether would hit something
+            # (e.g. the approach was not vertical): plan a new way home WITH the
+            # part, like a re-tether after a scan; still checked.
+            if planner is None:
+                raise
+            path = planner(self.arms[arm].home, t.here, self.domain.join(res.others(arm), self._pending_scenes()))
+            if path is None or not np.allclose(path.start, self.arms[arm].home, atol=1e-6) \
+                    or not np.allclose(path.end, t.here, atol=1e-6):
+                raise
+            new = Tether(path, sweeper(path))
+            res = res.with_region(arm, new.region())
+            self.events.append(("retether", arm, "attach"))
         self.res, self.tethers[arm], self.carrying[arm] = res, new, obj
         self._new_geometry(arm, sweeper)
+        if planner is not None:
+            self.arms[arm].planner = planner
         self.events.append(("attach", arm, obj))
 
-    def detach(self, arm, obj, sweeper, placed):
+    def detach(self, arm, obj, sweeper, placed, planner=None):
         """The arm let go of the part, which now rests in `placed` (cell
         frame); `sweeper` describes the arm without it. Both steps are free:
         - part := placed: placed lies inside the arm's region (its last
@@ -475,18 +537,27 @@ class Cell:
         self.tethers[arm] = new
         del self.carrying[arm]
         self._new_geometry(arm, sweeper)
+        if planner is not None:
+            self.arms[arm].planner = planner
         self.events.append(("detach", arm, obj))
 
     def _try_release(self, arm):
-        """Restore (arm ⋈ part) for parts the arm has put down, once their
-        regions are provably apart (checks that one pair)."""
+        """Once the arm is provably away: restore (arm ⋈ part) and (arm ⋈
+        patch) -- one pair each -- and coalesce the patches back into their
+        supports (free: same interferers again)."""
         for obj, holder in self.objects.items():
             if holder != arm or self.carrying.get(arm) == obj:
                 continue
+            pairs = [OBJ + obj] + [pt for pt, _ in self.patches.get(obj, [])]
+            res = self.res
             try:
-                self.res = self.res.restore(arm, OBJ + obj)
+                for o in pairs:
+                    res = res.restore(arm, o)
             except Conflict:
                 continue
+            for pt, support in self.patches.pop(obj, []):
+                res = res.coalesce(support, pt)
+            self.res = res
             self.objects[obj] = None
             self.events.append(("release", arm, obj))
 
@@ -499,10 +570,10 @@ class Cell:
         self._maintained.discard(id(self.tethers[arm]))
 
     def _object_regions(self, arm):
-        """Static things arm must avoid that retraction does not move: resting
-        parts, scanned namespaces (incl. updates still propagating)."""
-        regs = [self.res[OBJ + o] for o in self.objects if self.res.interferes(arm, OBJ + o)]
-        regs += [self.res[o] for o in self.res.owners() if str(o).startswith(SCENE)]
+        """Static things arm must avoid that retraction does not move: every
+        static owner it interferes with (environment, parts, scans, contact
+        patches of others), plus scan updates still propagating."""
+        regs = [self.res[o] for o in self.res.owners() if o not in self.arms and self.res.interferes(arm, o)]
         regs.append(self._pending_scenes())
         return regs
 
@@ -658,7 +729,7 @@ class Cell:
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
         homes = join_all(self.domain, [(self.res[o] if o in self.stranded else r)
-                                       for o, r in self.home_regions.items() if o != n] + [self.env]
+                                       for o, r in self.home_regions.items() if o != n]
                          + self._object_regions(n))
         path = arm.planner(here, req.goal, homes)
         if path is not None:
@@ -675,7 +746,7 @@ class Cell:
     def _yield_for(self, arm, claim_region):
         out = []
         for j in self.res.blockers(arm, claim_region):
-            if j == ENV or str(j).startswith(OBJ) or str(j).startswith(SCENE):
+            if j not in self.arms:
                 raise LawViolation("a claim was verified against the environment and the objects")
             if j in self.busy:
                 continue                                 # finishes first, then yields
