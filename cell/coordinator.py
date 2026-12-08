@@ -571,6 +571,9 @@ class Cell:
             raise LawViolation(f"{arm} does not carry {obj}")
         t = self.tethers[arm]
         self.res = self.res.shrunk(OBJ + obj, placed, why="the placed part lies inside the arm's region")
+        for r in self.queue:                     # a part now rests there: claims made before may cross it
+            if r.arm != arm:
+                r.claim = None
         new = Tether(t.path, sweeper(t.path))
         self.res = self.res.shrunk(arm, new.region())
         self.tethers[arm] = new
@@ -800,7 +803,10 @@ class Cell:
         out = []
         for j in self.res.blockers(arm, claim_region):
             if j not in self.arms:
-                raise LawViolation("a claim was verified against the environment and the objects")
+                # a static owner appeared/grew after this claim was planned
+                # (a part put down, a scan): the claim is stale, plan it again
+                self._requeue_claims()
+                return out
             if j in self.busy:
                 continue                                 # finishes first, then yields
             if j in self.stranded or j in self.pinned:  # claimed before it was stranded/pinned: claim again
