@@ -49,6 +49,7 @@ from .sweep import Tether
 
 ENV = "env"
 OBJ = "obj:"
+SCENE = "scene:"
 _PENDING = object()          # _try_grant: the plan is still being computed
 
 
@@ -109,6 +110,9 @@ class Cell:
         self.env = domain.empty() if env is None else env
         self.tethers = {n: Tether.at_home(a.home, a.sweeper) for n, a in self.arms.items()}
         self.home_regions = {n: t.region() for n, t in self.tethers.items()}
+        self.scene = {}                                  # ns -> {"version", "new", "acks", "pending"}
+        self.stranded = set()                            # arms whose tether no longer reaches home
+        self.quarantined = {}                            # arm -> scene owners it is too close to (frozen)
         self.objects = {}                                # object -> arm that took it, or None
         self.carrying = {}                               # arm -> object attached to it
         owned = {**self.home_regions, ENV: self.env}
@@ -239,14 +243,188 @@ class Cell:
                 r.claim = (r.claim[0], sw(r.claim[0]))
         self.events.append(("refine", name, "tightest" if belief.tight else "monotone",
                             round(belief.best.e_t, 4), round(belief.best.e_r, 5)))
-        # Feasibility is monotone in knowledge: smaller regions can only make
-        # more requests plannable, so give the deferred ones another chance.
+        self._retry_deferred()
+        return belief
+
+    def _retry_deferred(self):
+        """Feasibility is antitone in what is in the way: smaller regions
+        (sharper calibration, a scanned object gone) can only make more
+        requests plannable, so give the deferred ones another chance."""
         for r in self.deferred:
             r.status, r.claim, r.tried = "pending", None, None
             self.local[r.arm].append(r)
             self.events.append(("retry", r.arm, r.id))
         self.deferred = []
-        return belief
+
+    # ---- scanned scene: one update, every arm ------------------------------------------
+    #
+    # A namespace of scanned objects is one static owner 'scene:<ns>'. Arms
+    # see an update at different moments, so while it propagates the cell
+    # treats the namespace as OLD ∪ NEW: whichever version an arm has, it is
+    # inside that join. When every arm has acknowledged, it shrinks to NEW
+    # (lemma 1: free). Growing to OLD ∪ NEW is checked against the arms --
+    # but the scan is reality, so a conflict is never a refusal: a moving
+    # arm in the way is stopped (driver: stop, then halted()), an idle arm
+    # gets a new tether that avoids the objects, or is stranded at where it
+    # is. Until that is resolved, no grant may enter OLD ∪ NEW.
+
+    def update_scene(self, ns, region):
+        """New content of namespace `ns` (cell frame). Returns
+        {"version", "stop": [arms the driver must stop now], "stranded": [...]}"""
+        owner = SCENE + ns
+        st = self.scene.setdefault(ns, {"version": 0, "new": None, "acks": set(), "pending": None})
+        if owner not in self.res:                                 # a new owner with ∅: free
+            self.res = self.res._new({**self.res._m, owner: self.domain.empty()})
+        old = self.res[owner]
+        st["version"] += 1
+        st["new"], st["acks"] = region, set()
+        st["pending"] = self.domain.join(old, region)            # OLD ∪ NEW while it propagates
+        self.events.append(("scene", ns, st["version"]))
+        out = self._settle_scene(ns)
+        out["version"] = st["version"]
+        return out
+
+    def ack_scene(self, ns, version, arm):
+        """Arm `arm` has version `version` of namespace `ns` in its own scene."""
+        st = self.scene[ns]
+        if version != st["version"]:
+            return
+        st["acks"].add(arm)
+        self._maybe_commit(ns)
+
+    def _settle_scene(self, ns):
+        """Install OLD ∪ NEW if no arm is in the way; resolve idle arms that are."""
+        st = self.scene[ns]
+        owner, T = SCENE + ns, st["pending"]
+        stop, stranded = [], []
+        for a in [o for o in self.res.blockers(owner, T) if o in self.arms]:
+            if a in self.busy:
+                stop.append(a)
+            elif not self._retether_around(a, T):
+                stranded.append(a)
+                if self.res.blockers(owner, T).count(a):
+                    # the scan reaches where the arm STANDS: reality cannot be
+                    # refused and the arm cannot get away by itself. Quarantine:
+                    # relax (arm ⋈ scene) -- lemma 3, free -- and freeze the arm
+                    # (no grants, never asked to yield) until restore() succeeds.
+                    self.res = self.res.relax(a, owner)
+                    self.quarantined.setdefault(a, set()).add(owner)
+                    self.events.append(("quarantine", a, ns))
+        if not stop:
+            try:
+                self.res = self.res.with_region(owner, T)
+                st["pending_installed"] = True
+                self._maybe_commit(ns)
+            except Conflict as e:
+                raise LawViolation(f"scan {ns} still conflicts with {e.blockers}") from e
+        for a in stranded:
+            self.events.append(("stranded", a, ns))
+        return {"stop": stop, "stranded": stranded}
+
+    def _maybe_commit(self, ns):
+        st = self.scene[ns]
+        if st.get("pending_installed") and st["acks"] >= set(self.arms):
+            self.res = self.res.shrunk(SCENE + ns, st["new"], why="NEW ⊆ OLD ∪ NEW")
+            st["pending"], st["pending_installed"] = None, False
+            self.events.append(("scene_committed", ns, st["version"]))
+            self._retry_deferred()
+
+    def _pending_scenes(self):
+        return join_all(self.domain, [st["pending"] for st in self.scene.values() if st.get("pending") is not None])
+
+    def _retether_around(self, a, T):
+        """Give idle arm `a` a tether that avoids T: keep the longest prefix of
+        its tether that is clear of T and plan from there to here (shorter
+        than from home, so likelier to succeed); else from home. If neither
+        works the arm is STRANDED: its tether shrinks to where it is. A
+        stranded arm cannot retract, so for everybody else it counts as a
+        static obstacle (claims avoid it, it is never asked to yield) until
+        maintenance finds it a way home again."""
+        arm, t = self.arms[a], self.tethers[a]
+        avoid = self.domain.join(self.res.others(a), T)
+        k = t.longest_prefix_separated(self.domain, T)
+        for start in ([] if k is None else [k]) + ([0] if k != 0 else []):
+            prefix = Tether(t.path.prefix(start), t.swept.prefix(start))
+            if start == t.path.n_segments:
+                new = prefix
+            else:
+                path = arm.planner(prefix.here, t.here, avoid)
+                if path is None or not np.allclose(path.start, prefix.here, atol=1e-6) \
+                        or not np.allclose(path.end, t.here, atol=1e-6):
+                    continue
+                new = prefix.extended(path, arm.sweeper(path))
+            if self.domain.separated(new.region(), T) and not self.res.blockers(a, new.region()):
+                self.res = self.res.with_region(a, new.region())
+                self.tethers[a] = new
+                self.events.append(("retether", a, start))
+                return True
+        self._strand(a)
+        return False
+
+    def _strand(self, a):
+        from .sweep import Path
+        arm, t = self.arms[a], self.tethers[a]
+        here = Path.identity(t.here)
+        new = Tether(here, arm.sweeper(here))
+        self.res = self.res.shrunk(a, new.region())
+        self.tethers[a] = new
+        self.stranded.add(a)
+        for r in self.queue:                              # claims assumed it could go home
+            r.claim = None
+        self.events.append(("stranded", a))
+
+    def _unstrand(self, a):
+        """Maintenance: a way home for a stranded arm (checked like a grant,
+        and clear of every waiting claim)."""
+        arm, t = self.arms[a], self.tethers[a]
+        path = arm.planner(arm.home, t.here, self.domain.join(self.res.others(a), self._pending_scenes()))
+        if path is None or not np.allclose(path.start, arm.home, atol=1e-6) \
+                or not np.allclose(path.end, t.here, atol=1e-6):
+            return False
+        new = Tether(path, arm.sweeper(path))
+        claims = join_all(self.domain, [r.claim[1].region() for r in self.queue if r.claim and r.arm != a])
+        if not self.domain.separated(new.region(), self.domain.join(claims, self._pending_scenes())):
+            return False
+        try:
+            self.res = self.res.with_region(a, new.region())
+        except Conflict:
+            return False
+        self.tethers[a] = new
+        self.stranded.discard(a)
+        self.events.append(("unstranded", a))
+        return True
+
+    def halted(self, arm, q):
+        """The driver stopped `arm`'s motion; it stands at q. Cut the tether
+        there (the part beyond q was never travelled), put an interrupted
+        request back at the front, and settle pending scene updates."""
+        from .sweep import Path
+        m = self.busy.pop(arm)
+        t, sw = self.tethers[arm], self.arms[arm].sweeper
+        W = t.path.waypoints
+        first = t.path.n_segments - m.path.n_segments if m.kind == "move" else 0
+        best, bi = np.inf, first
+        for i in range(first, t.path.n_segments):
+            a, b = W[i], W[i + 1]
+            d = b - a
+            dd = float(d @ d)
+            s = 0.0 if dd == 0 else float(np.clip((q - a) @ d / dd, 0, 1))
+            e = float(np.max(np.abs(q - (a + s * d))))
+            if e < best:
+                best, bi = e, i
+        line = Path([W[bi], q])
+        new = Tether(t.path.prefix(bi).then(line), t.swept.prefix(bi).then(sw(line)))
+        self.res = self.res.with_region(arm, new.region())
+        self.tethers[arm] = new
+        if m.request is not None:
+            m.request.status, m.request.claim, m.request.tried, m.request.future = "pending", None, None, None
+            self.local[arm].appendleft(m.request)
+        self.events.append(("halted", arm, m.kind))
+        stranded = []
+        for ns, st in self.scene.items():
+            if st.get("pending") is not None and not st.get("pending_installed"):
+                stranded += self._settle_scene(ns)["stranded"]
+        return stranded
 
     # ---- objects: take, attach, detach, release --------------------------------------
     #
@@ -321,8 +499,12 @@ class Cell:
         self._maintained.discard(id(self.tethers[arm]))
 
     def _object_regions(self, arm):
-        """Resting parts arm must avoid (claims: retraction does not move them)."""
-        return [self.res[OBJ + o] for o in self.objects if self.res.interferes(arm, OBJ + o)]
+        """Static things arm must avoid that retraction does not move: resting
+        parts, scanned namespaces (incl. updates still propagating)."""
+        regs = [self.res[OBJ + o] for o in self.objects if self.res.interferes(arm, OBJ + o)]
+        regs += [self.res[o] for o in self.res.owners() if str(o).startswith(SCENE)]
+        regs.append(self._pending_scenes())
+        return regs
 
     # ---- rules ----------------------------------------------------------------------
 
@@ -361,6 +543,19 @@ class Cell:
         for n in self.arms:
             if n not in self.busy and n in self.objects.values():
                 self._try_release(n)
+        for n, owners in list(self.quarantined.items()):
+            for o in list(owners):
+                try:
+                    self.res = self.res.restore(n, o)       # checks exactly this pair
+                except Conflict:
+                    continue
+                owners.discard(o)
+                self.events.append(("quarantine_lifted", n, o))
+            if not owners:
+                del self.quarantined[n]
+        for n in list(self.stranded):
+            if n not in self.busy and n not in self.quarantined and self._unstrand(n):
+                return
         if not self.tighten:
             return
         if self._maint_job is not None:
@@ -377,7 +572,7 @@ class Cell:
             return
         for n in self.arms:
             t = self.tethers[n]
-            if n in self.busy or id(t) in self._maintained or t.path.n_segments <= 1:
+            if n in self.busy or n in self.stranded or id(t) in self._maintained or t.path.n_segments <= 1:
                 continue
             self._maintained.add(id(t))
             if self.parallel and self.arms[n].path_ok is not None:
@@ -417,8 +612,13 @@ class Cell:
 
     def _try_grant(self, req, older_claims, head, older_sig=()):
         n, arm = req.arm, self.arms[req.arm]
+        if n in self.quarantined:
+            return _PENDING                              # frozen: waits, holds nothing new
         here = self.tethers[n].here
         if head and req.claim is not None:               # the yields may have cleared the way
+            if not self.domain.separated(req.claim[1].region(), self._pending_scenes()):
+                req.claim = None                          # the world changed: claim again
+                return None
             return self._grant(req, *req.claim)
         # Event-driven: re-plan only if what this request must avoid changed since
         # its last failed attempt (others' regions, older claims, its own start).
@@ -444,7 +644,7 @@ class Cell:
             req.tried = seen
             return None
         swept = arm.sweeper(path)                        # our own sweep, not the planner's word
-        if not self.domain.separated(swept.region(), older_claims):
+        if not self.domain.separated(swept.region(), self.domain.join(older_claims, self._pending_scenes())):
             req.tried = seen
             return None
         m = self._grant(req, path, swept)
@@ -457,7 +657,8 @@ class Cell:
             return True
         n, arm = req.arm, self.arms[req.arm]
         here = self.tethers[n].here
-        homes = join_all(self.domain, [r for o, r in self.home_regions.items() if o != n] + [self.env]
+        homes = join_all(self.domain, [(self.res[o] if o in self.stranded else r)
+                                       for o, r in self.home_regions.items() if o != n] + [self.env]
                          + self._object_regions(n))
         path = arm.planner(here, req.goal, homes)
         if path is not None:
@@ -474,10 +675,13 @@ class Cell:
     def _yield_for(self, arm, claim_region):
         out = []
         for j in self.res.blockers(arm, claim_region):
-            if j == ENV or str(j).startswith(OBJ):
+            if j == ENV or str(j).startswith(OBJ) or str(j).startswith(SCENE):
                 raise LawViolation("a claim was verified against the environment and the objects")
             if j in self.busy:
                 continue                                 # finishes first, then yields
+            if j in self.stranded:                       # claimed before it was stranded: claim again
+                self._requeue_claims()
+                return out
             if self._contract(j, avoid=claim_region):    # a yield without moving
                 self.events.append(("yield_by_contraction", j, arm))
                 continue
@@ -523,6 +727,10 @@ class Cell:
             if arm.path_ok(line, others):
                 return new
         return None
+
+    def _requeue_claims(self):
+        for r in self.queue:
+            r.claim = None
 
     def _install_contraction(self, n, t, new):
         """Verify against the CURRENT state and install."""

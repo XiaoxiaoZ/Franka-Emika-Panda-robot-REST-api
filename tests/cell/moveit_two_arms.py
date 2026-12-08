@@ -90,6 +90,7 @@ class Monitor(threading.Thread):
         super().__init__(daemon=True)
         self.arms, self.delta = arms, delta
         self.samples, self.stop_flag, self.min_d, self.error = [], False, math.inf, None
+        self.obstacle, self.min_obstacle = None, math.inf      # a scanned box (true pose), if any
 
     def run(self):
         while not self.stop_flag:
@@ -100,6 +101,12 @@ class Monitor(threading.Thread):
                     geo[n] = a.geometry_batch([q])[0].transformed(*MOUNTS[n])
                 lb, _ = rg.distance_bounds(geo["A"], geo["B"])
                 self.min_d = min(self.min_d, lb)
+                ob = self.obstacle
+                if ob is not None:
+                    d = min(rg.distance_bounds(g, ob)[0] for g in geo.values())
+                    self.min_obstacle = min(self.min_obstacle, d)
+                    if d < self.delta - 1e-6:
+                        self.error = f"an arm is {d:.4f} m from the scanned box"
                 self.samples.append((time.time(), lb))
                 if lb < self.delta - 1e-6:
                     self.error = f"distance {lb:.4f} m < delta"
@@ -126,6 +133,10 @@ def main():
     ap.add_argument("--contract", type=int, default=1, help="contract tethers with straight shortcuts")
     ap.add_argument("--parallel", type=int, default=1, help="speculative parallel planning")
     ap.add_argument("--lease", type=int, default=1, help="hold both arms' motion leases (watchdog 0.5 s)")
+    ap.add_argument("--scan-at", type=int, default=-1,
+                    help="after this many finished requests a scan adds a box in the middle")
+    ap.add_argument("--scan-remove-after", type=int, default=4,
+                    help="... and this many requests later the box is gone again")
     ap.add_argument("--label", default=None)
     args = ap.parse_args()
     rng = np.random.default_rng(7)
@@ -155,6 +166,15 @@ def main():
                         path_ok=a.path_checker(lambda n=n: belief[n]) if args.contract else None)
                     for n, a in arms.items()], parallel_planning=args.parallel)
     calibrations, refusals, seen_B, tried_at = [], [], [], -1
+    scan = {"added_at": None, "removed_at": None, "stopped": [], "acks_s": []}
+
+    def push_scene(version):
+        """Distribute the cell's view to every arm and acknowledge it."""
+        for n, a in arms.items():
+            t1 = time.time()
+            a.show_obstacles(cell.res.others(n), belief[n])
+            cell.ack_scene("scan", version, n)
+            scan["acks_s"].append(round(time.time() - t1, 2))
 
     # tasks: both arms reach into the shared middle -- the first goal is the SAME
     # spot for both (a contest), then different middle and side goals.
@@ -243,6 +263,31 @@ def main():
             if lost:
                 raise RuntimeError(f"lost the motion lease of {lost} (watchdog?)")
             ndone = sum(r.status == "done" for r in reqs)
+            if args.scan_at >= 0 and scan["added_at"] is None and ndone >= args.scan_at:
+                # a plausible scan: a box in the shared middle, but not on top of an arm
+                now_geo = {n: a.geometry_batch([a.joints()])[0].transformed(*MOUNTS[n]) for n, a in arms.items()}
+                for c in ([0.6, 0.0, 0.12], [0.6, 0.3, 0.12], [0.6, -0.3, 0.12], [0.5, 0.0, 0.5]):
+                    box = rg.Region([rg.box([0.14, 0.14, 0.14], t=[BASE_DISTANCE / 2 + c[0] - 0.6, c[1], c[2]])])
+                    if all(rg.distance_bounds(g, box)[0] > args.delta + 0.05 for g in now_geo.values()):
+                        break
+                out = cell.update_scene("scan", box)
+                mon.obstacle = box
+                for a in out["stop"]:                               # stop the arms in the way
+                    arms[a]._get("/control/stop")
+                    pid = running.pop(a)[0]
+                    wait_execution(arms[a], pid)
+                    cell.halted(a, arms[a].joints())
+                    scan["stopped"].append(a)
+                push_scene(out["version"])
+                scan["added_at"], scan["added_ndone"] = round(time.time() - t0, 1), ndone
+                print(f"[{time.time() - t0:6.1f}s] scan: box in the middle; stopped {out['stop']}, stranded {out['stranded']}")
+            if scan["added_at"] is not None and scan["removed_at"] is None \
+                    and ndone >= scan["added_ndone"] + args.scan_remove_after:
+                out = cell.update_scene("scan", rg.Region())
+                push_scene(out["version"])
+                mon.obstacle = None
+                scan["removed_at"] = round(time.time() - t0, 1)
+                print(f"[{time.time() - t0:6.1f}s] scan: box gone")
             if 0 <= args.calibrate_after <= ndone and ndone > tried_at and len(seen_B) >= 6:
                 # Simulated observation: A's wrist camera sees B's hand at the
                 # configurations B has passed through -> points in A's base = the
@@ -286,7 +331,7 @@ def main():
     elapsed = time.time() - t0
     summary = {
         "label": args.label, "b_belief": args.b_belief, "b_uncert": args.b_uncert, "calibrations": calibrations,
-        "calibration_refusals": refusals,
+        "calibration_refusals": refusals, "scan": scan, "min_distance_to_scan_m": round(mon.min_obstacle, 4),
         "fidelity": args.fidelity, "delta_m": args.delta, "elapsed_s": round(elapsed, 1),
         "requests": {r.id: (r.arm, r.status) for r in reqs},
         "done": sum(r.status == "done" for r in reqs), "infeasible": sum(r.status == "infeasible" for r in reqs),
