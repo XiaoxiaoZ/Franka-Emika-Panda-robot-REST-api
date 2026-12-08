@@ -65,7 +65,7 @@ class Driver:
         d = true_min_distance(gb, go)
         self.min_obj_other = min(self.min_obj_other, d)
         self.t.assertGreaterEqual(d, DELTA - 1e-9, "B hits the object")
-        if self.cell.objects["part"] != "A":                         # A no longer answers for it
+        if self.cell.objects["part"] != "A":                         # A no longer may touch it
             self.t.assertGreaterEqual(true_min_distance(ga, go), DELTA - 1e-9, "A hits a released object")
         for n in done:
             del self.prog[n]
@@ -142,10 +142,11 @@ class TestPickAndPlace(unittest.TestCase):
         cell.arms["A"].planner = make_planner(swA, D, rng, tries=100)
         drv.obj_at, models["A"][0] = placed, toy
         self.assertEqual(cell.objects["part"], "A")
+        self.assertEqual(cell.res["obj:part"], placed)
         # ... and go home: once A is provably away, the part is released
         r3 = cell.request("A", home)
         drv.run_until(lambda: r3.status == "done" and all(r.status in ("done", "infeasible") for r in reqB)
-                      and cell.objects["part"] == OBJ + "part")
+                      and cell.objects["part"] is None)
         kinds = [e[0] for e in cell.events]
         for k in ("take", "attach", "detach", "release"):
             self.assertIn(k, kinds)
@@ -156,18 +157,50 @@ class TestPickAndPlace(unittest.TestCase):
 
 
 class TestOwnershipAlgebra(unittest.TestCase):
-    def test_merge_needs_no_check_and_split_needs_one(self):
-        from cell.algebra import Reservations, SetDomain
-        D = SetDomain()
-        f = Reservations(D, {"arm": frozenset({1, 2}), "obj": frozenset({5}), "other": frozenset({9})})
-        g = f.merge("arm", "obj")
-        self.assertEqual(g["arm"], frozenset({1, 2, 5}))
+    D = None
+
+    def setUp(self):
+        from cell.algebra import SetDomain
+        self.D = SetDomain()
+        dyn = {"armA", "armB"}
+        self.inter = lambda a, b: a in dyn or b in dyn       # static things never keep apart
+
+    def test_take_part_resting_on_the_table_is_free(self):
+        """The counterexample to 'take = merge regions': a part touching the
+        table. As a relation change it needs no check and stays well-defined."""
+        from cell.algebra import Reservations
+        # the part {6, 7} rests on the table {5, 6}: they share cell 6
+        f = Reservations(self.D, {"armA": frozenset({1}), "armB": frozenset({9}), "table": frozenset({5, 6}),
+                                  "obj:part": frozenset({6, 7})}, interferes=self.inter)
+        g = f.relax("armA", "obj:part")
         self.assertTrue(g.compatible())
-        # the arm still touches the object: cannot split yet
+        g = g.with_region("armA", frozenset({1, 7}))         # A touches its part (away from the table) ...
         with self.assertRaises(Conflict):
-            g.split("arm", frozenset({1, 2, 5}), "obj", frozenset({5}))
-        h = g.split("arm", frozenset({1}), "obj", frozenset({5}))
-        self.assertTrue(h.compatible())
+            g.with_region("armB", frozenset({7}))            # ... B still may not
+        # Reaching the contact zone itself (cell 6) still conflicts with the table:
+        # contact tasks vs a safety distance is an open modelling question.
+        with self.assertRaises(Conflict):
+            g.with_region("armA", frozenset({1, 6}))
+
+    def test_relation_antitone_and_restore_checks_one_pair(self):
+        from cell.algebra import Reservations
+        rng = np.random.default_rng(9)
+        for _ in range(300):
+            m = {o: frozenset(rng.choice(20, size=rng.integers(0, 4), replace=False).tolist())
+                 for o in ("armA", "armB", "table", "obj:p")}
+            try:
+                f = Reservations(self.D, m, interferes=self.inter)
+            except Conflict:
+                continue
+            a, b = "armA", ("armB", "table", "obj:p")[rng.integers(3)]
+            g = f.relax(a, b)
+            self.assertTrue(g.compatible())                  # lemma 3: fewer pairs, still defined
+            h = g.with_region(a, g[a] | g[b]) if not g.blockers(a, g[a] | g[b]) else g
+            try:
+                k = h.restore(a, b)
+                self.assertTrue(k.compatible())              # restoring checks exactly that pair
+            except Conflict:
+                self.assertFalse(self.D.separated(h[a], h[b]))
 
 
 if __name__ == "__main__":

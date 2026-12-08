@@ -13,14 +13,27 @@ here: MetricDomain (geometric Regions, 'apart' = distance >= delta) and
 SetDomain (finite sets, 'apart' = disjoint); the latter is exact, so the
 laws can be tested against it without numerical noise.
 
-A Reservations value is an owner-indexed family of regions. The partial
-product `f * g` of two families over disjoint owner sets is defined iff
-every region of f is separated from every region of g. This is a partial
-commutative monoid (a separation algebra): the unit is the empty family,
-and definedness is downward closed -- shrinking a region can never make a
-defined product undefined, which is why releasing space needs no
-permission (lemma 1) and why changing one owner's region never affects
-another owner's guarantees (lemma 2, the frame property).
+A Reservations value is an owner-indexed family of regions ρ together with
+a symmetric INTERFERENCE relation ⋈ on owners. It is well-defined iff
+
+        for every pair a ⋈ b:   ρ(a) and ρ(b) are separated.
+
+⋈ = (a base relation given by the cell: arms interfere with everything,
+static things -- environment, scanned objects, parts -- never with each
+other, a tube may lie in a bin) minus explicit exemptions (an arm may touch
+the part it has taken). The partial product `f * g` of families over
+disjoint owners is defined iff the union is well-defined: a partial
+commutative monoid (a separation algebra), unit the empty family.
+
+Definedness is MONOTONE in the regions and ANTITONE in ⋈:
+
+  lemma 1  shrinking a region keeps it defined       -> releasing space is free
+  lemma 2  changing a's region touches only pairs a ⋈ x  (frame property)
+  lemma 3  removing pairs from ⋈ keeps it defined     -> taking a part is free;
+           adding a pair back needs a check of that one pair (releasing it)
+
+Every transition below is one of: grow (checked), shrink (free), replace
+(checked), relax ⋈ (free), restore ⋈ (one pair checked).
 """
 from functools import reduce
 
@@ -79,17 +92,31 @@ class LawViolation(Exception):
     hold -- a bug or a misbehaving black box, never a normal outcome."""
 
 
-class Reservations:
-    """Immutable owner -> region family whose regions are pairwise separated."""
-    __slots__ = ("domain", "_m")
+def _always(a, b):
+    return True
 
-    def __init__(self, domain, owned=None, _checked=False):
+
+class Reservations:
+    """Immutable (owner -> region, interference relation), well-defined:
+    regions of interfering owners are separated."""
+    __slots__ = ("domain", "_m", "base", "exempt")
+
+    def __init__(self, domain, owned=None, _checked=False, interferes=None, exempt=frozenset()):
         self.domain = domain
         self._m = dict(owned or {})
+        self.base = interferes or _always
+        self.exempt = frozenset(exempt)
         if not _checked:
             bad = self.conflicting_pairs()
             if bad:
                 raise Conflict(bad[0][0], [bad[0][1]])
+
+    def _new(self, m=None, exempt=None):
+        return Reservations(self.domain, self._m if m is None else m, _checked=True, interferes=self.base,
+                            exempt=self.exempt if exempt is None else exempt)
+
+    def interferes(self, a, b):
+        return a != b and self.base(a, b) and frozenset((a, b)) not in self.exempt
 
     # -- reading
     def owners(self):
@@ -102,18 +129,18 @@ class Reservations:
         return owner in self._m
 
     def others(self, owner):
-        """Join of everybody else's regions: what `owner` must stay away from."""
-        return join_all(self.domain, (r for o, r in self._m.items() if o != owner))
+        """Join of the regions `owner` must stay away from (interfering owners)."""
+        return join_all(self.domain, (r for o, r in self._m.items() if o != owner and self.interferes(owner, o)))
 
     def blockers(self, owner, region):
         """Owners other than `owner` whose region is not separated from `region`."""
         return [o for o, r in self._m.items()
-                if o != owner and not self.domain.separated(region, r)]
+                if o != owner and self.interferes(owner, o) and not self.domain.separated(region, r)]
 
     def conflicting_pairs(self):
         items = list(self._m.items())
         return [(a, b) for i, (a, ra) in enumerate(items) for b, rb in items[i + 1:]
-                if not self.domain.separated(ra, rb)]
+                if self.interferes(a, b) and not self.domain.separated(ra, rb)]
 
     def compatible(self):
         return not self.conflicting_pairs()
@@ -124,11 +151,11 @@ class Reservations:
         disjoint and every cross pair is separated; otherwise None."""
         if set(self._m) & set(other._m):
             return None
-        for ra in self._m.values():
-            for rb in other._m.values():
-                if not self.domain.separated(ra, rb):
+        for a, ra in self._m.items():
+            for b, rb in other._m.items():
+                if self.interferes(a, b) and not self.domain.separated(ra, rb):
                     return None
-        return Reservations(self.domain, {**self._m, **other._m}, _checked=True)
+        return self._new({**self._m, **other._m})
 
     # -- transitions (each returns a new value; the old one is untouched)
     def with_region(self, owner, region):
@@ -139,7 +166,7 @@ class Reservations:
             raise Conflict(owner, b)
         m = dict(self._m)
         m[owner] = region
-        return Reservations(self.domain, m, _checked=True)
+        return self._new(m)
 
     def extended(self, owner, delta):
         """with_region(owner, self[owner] ∪ delta), checking only `delta`:
@@ -151,48 +178,36 @@ class Reservations:
             raise Conflict(owner, b)
         m = dict(self._m)
         m[owner] = self.domain.join(self[owner], delta)
-        return Reservations(self.domain, m, _checked=True)
+        return self._new(m)
 
-    def shrunk(self, owner, region):
-        """Like with_region, for a region the caller claims is contained in
-        the current one. By downward closure that can never conflict, so a
-        conflict here means the claim was false: LawViolation."""
+    def shrunk(self, owner, region, why="the new region is inside the old one"):
+        """with_region for a change the caller can PROVE harmless (`why`):
+        a shrink (lemma 1), or a region inside another owner's whose
+        interferers include all of this owner's. A conflict here means the
+        proof's premise was false: LawViolation."""
         try:
             return self.with_region(owner, region)
         except Conflict as e:
-            raise LawViolation(f"shrinking {owner} conflicts with {e.blockers}: "
-                               "the new region was not inside the old one") from e
+            raise LawViolation(f"{owner}: conflicts with {e.blockers} although {why}") from e
 
-    def merge(self, into, frm):
-        """Ownership transfer: `frm`'s region becomes part of `into`'s and
-        `frm` disappears. Needs NO check: every third owner is apart from
-        both, hence (join law) from their union; and the pair itself is no
-        longer required to be apart -- one owner may touch its own things
-        (a gripper its part)."""
-        if frm not in self._m or into == frm:
-            raise KeyError(frm)
-        m = dict(self._m)
-        r = m.pop(frm)
-        m[into] = self.domain.join(m.get(into, self.domain.empty()), r)
-        return Reservations(self.domain, m, _checked=True)
+    def relax(self, a, b):
+        """a and b need no longer keep apart (lemma 3: free)."""
+        return self._new(exempt=self.exempt | {frozenset((a, b))})
 
-    def split(self, owner, rest, new_owner, part):
-        """Inverse of merge: `owner` keeps `rest`, `new_owner` gets `part`.
-        The caller claims rest ∪ part ⊆ the old region, so third owners need
-        no check; only rest vs part must now be apart (they are different
-        owners again). Raises Conflict if they are not (yet)."""
-        if new_owner in self._m:
-            raise KeyError(f"{new_owner} exists")
-        if not self.domain.separated(rest, part):
-            raise Conflict(new_owner, [owner])
-        m = dict(self._m)
-        m[owner], m[new_owner] = rest, part
-        return Reservations(self.domain, m, _checked=True)
+    def restore(self, a, b):
+        """a and b must keep apart again: checks that one pair, raises
+        Conflict if they are not (yet) separated."""
+        pair = frozenset((a, b))
+        if pair not in self.exempt:
+            return self
+        if self.base(a, b) and not self.domain.separated(self[a], self[b]):
+            raise Conflict(b, [a])
+        return self._new(exempt=self.exempt - {pair})
 
     def without(self, owner):
         m = dict(self._m)
         m.pop(owner, None)
-        return Reservations(self.domain, m, _checked=True)
+        return self._new(m)
 
     def __repr__(self):
         return f"Reservations({sorted(map(str, self._m))})"
