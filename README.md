@@ -55,6 +55,32 @@ scans / hand-eye calibration FOV; `ppx≈428`).
 > D435 minimum range is ~0.28 m at 640×480 — closer surfaces (and shiny metal)
 > return no depth (0 / black in the preview).
 
+#### Optional: raw left/right infrared images (extra feature, off by default)
+
+Start the server with `FRANKA_CAMERA_IR=1` to also stream the D435's two
+infrared imagers (the stereo pair the depth is computed from). Without it,
+nothing changes: no IR streams are opened and these endpoints do not exist.
+
+All of the D435's infrared formats are available, switchable at run time:
+
+| Format | Resolutions | Depth | Notes |
+|---|---|---|---|
+| `y8` (default) | 424×240 … 1280×720, 6–90 fps (848×480 @ 15 by default) | yes, same resolution and rate | 8-bit, rectified by the camera |
+| `y8` | 1280×800 (full sensor), 6–30 fps | no (depth has no such size) | 8-bit, rectified |
+| `y16` | 640×400, 1280×800 @ 15 fps | no | 16-bit, **unrectified** calibration format; the SDK gives no intrinsics |
+
+Color stays on in every mode. IR images are **not** aligned to color.
+
+- `GET /camera/ir?side=left|right` — one IR image as lossless PNG (8-bit in `y8`, 16-bit in `y16`). Headers `X-Frame-Id` / `X-Frame-TS` (same ids as color/depth), `X-IR-Format`, `X-IR-Emitter` (on/off).
+- `GET /camera/ir_pair` — left and right from the **same frameset** as compressed `.npz`: `ir_left`, `ir_right` (uint8 or uint16), `ir_format`, `frame_id`, `ts`, `emitter_enabled`, intrinsics (`left_fx` … `right_ppy`; NaN when unrectified), `right_to_left_rotation` (column-major), `right_to_left_translation_m`, `baseline_m`.
+- `GET /camera/ir/modes` — every infrared mode the camera offers.
+- `GET /camera/ir/config` — the current mode; with `format=y8|y16&width=&height=&fps=` switch it. The stream restarts (~1 s), the mode is checked against the device and the previous one is restored on failure (400). While depth is off, the depth endpoints answer 503 and say so.
+- `GET /camera/emitter[?on=0|1]` — read or switch the IR dot projector. Off: clean IR images (no dot pattern); on (default): better depth on textureless surfaces.
+- `GET /camera/info` then also contains `infrared_mode` and `infrared` (intrinsics, extrinsics, baseline, emitter state).
+
+Measured on this camera (D435, fw 5.17.0.10): baseline 50.04 mm; all modes above verified.
+
+
 - `GET /state`
   Get current pose and gripper state. `gripper`: 1 = open, 0 = closed.
   ```json

@@ -417,12 +417,25 @@ def web_ui():
 # Constructing the object is cheap (no USB access); the device opens lazily on
 # the first /camera request, so the debug reloader's supervisor process never
 # claims the camera. All camera endpoints are lock-free w.r.t. robot motion.
-camera = RealsenseCamera()
+# Optional extra: raw left/right infrared images (FRANKA_CAMERA_IR=1). Off by
+# default -- then no IR streams are opened and the /camera/ir* endpoints do
+# not exist.
+CAMERA_IR = os.environ.get("FRANKA_CAMERA_IR", "0") == "1"
+camera = RealsenseCamera(ir=CAMERA_IR)
 
 
 def _camera_unavailable(err):
+    if CAMERA_IR and camera.ir_format == "y16":
+        err = f"{err or 'unavailable'} -- the camera is in infrared y16 mode (no depth); " \
+              "switch back with /camera/ir/config?format=y8"
     return jsonify({"error": "camera_unavailable",
                     "msg": err or "RealSense D435 not reachable"}), 503
+
+
+if CAMERA_IR:
+    import camera_ir_api
+    camera_ir_api.init(camera, _camera_unavailable)
+    app.register_blueprint(camera_ir_api.bp)
 
 
 @app.route('/camera/info', methods=['GET'])
@@ -507,6 +520,8 @@ def camera_color():
     fr = camera.latest()
     if fr is None:
         return _camera_unavailable("no frame yet")
+    if "color" not in fr:
+        return _camera_unavailable("no color stream in the current infrared mode (y16); see /camera/ir/config")
     import cv2
     if fmt == "png":
         ok2, buf = cv2.imencode(".png", fr["color"])
@@ -629,7 +644,10 @@ def camera_stream():
                     _time.sleep(0.05)
                     continue
             else:
-                img = fr["color"]
+                img = fr.get("color")
+                if img is None:                      # infrared y16 mode without color
+                    _time.sleep(0.05)
+                    continue
             ok2, buf = cv2.imencode(".jpg", img, encode_params)
             if not ok2:
                 return
