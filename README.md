@@ -78,7 +78,14 @@ Color stays on in every mode. IR images are **not** aligned to color.
 - `GET /camera/emitter[?on=0|1]` — read or switch the IR dot projector. Off: clean IR images (no dot pattern); on (default): better depth on textureless surfaces.
 - `GET /camera/info` then also contains `infrared_mode` and `infrared` (intrinsics, extrinsics, baseline, emitter state).
 
-Measured on this camera (D435, fw 5.17.0.10): baseline 50.04 mm; all modes above verified.
+Raw stereo capture and depth-camera settings (same `FRANKA_CAMERA_IR=1`):
+
+- `GET /camera/raw_burst?n=30` — n consecutive raw framesets (1–120) as `.npz`: `ir_left`, `ir_right` (n×480×848 uint8, Y8 rectified), `depth` (n×480×848 uint16, raw device units taken **before** alignment, no filters, pixel-registered to `ir_left`), `frame_numbers` / `timestamps_ms` (n×3), `info_json` (per-frame metadata — `null` where the camera does not report it, never guessed —, intrinsics of left/right IR and depth, baseline, `depth_scale_m`, advanced-mode JSON, firmware, model, serial, number of dropped framesets, device settings read before and after). Needs the default `y8` 848×480 mode.
+  **One row = one exposure:** the three hardware frame timestamps are identical; framesets where they differ are dropped and counted. On this machine the camera's per-frame metadata (UVC metadata) is not available, so the SDK's frame numbers are host-side counters per stream: they are reported as delivered, but can differ by a constant between depth and IR and must not be used to pair frames (`info_json.frame_counter_source` = `host`).
+- `GET|POST /camera/depth_settings` — read / change `emitter_enabled`, `enable_auto_exposure` (1 = back to auto), `exposure` (µs), `gain`, `visual_preset` (`default`, `high_accuracy`, `high_density`, …; "High Accuracy" also works), `laser_power` (mW), `depth_units` (m; `depth_scale` is read again). Values are read back from the device; unsupported or out-of-range → 400, nothing changed. The preset is applied first, then the rest. The complete original settings are saved before the first change; `POST /camera/depth_settings?restore=1` puts them all back (auto exposure last, because writing a manual exposure switches it off).
+- `POST /camera/capture` — capture with **temporary** settings in steps (e.g. emitter on vs off), restored after each step.
+
+Measured on this camera (D435, fw 5.17.0.10): baseline 50.04 mm; all modes above verified; `raw_burst?n=30` 3.9 s / 17 MB.
 
 
 - `GET /state`

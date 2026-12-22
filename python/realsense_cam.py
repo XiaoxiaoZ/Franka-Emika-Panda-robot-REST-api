@@ -44,6 +44,35 @@ def _import_rs():
         return rs
 
 
+def _frame_info(f):
+    """Frame number, device timestamp and the per-frame metadata the camera
+    reports (what was REALLY in effect for this frame), where available."""
+    rs = _import_rs()
+    out = {"frame_number": int(f.get_frame_number()), "timestamp_ms": float(f.get_timestamp()),
+           "timestamp_domain": str(f.get_frame_timestamp_domain()).split(".")[-1]}
+    try:
+        out["hw_frame_counter"] = int(f.get_frame_metadata(rs.frame_metadata_value.frame_counter)) \
+            if f.supports_frame_metadata(rs.frame_metadata_value.frame_counter) else None
+    except Exception:
+        out["hw_frame_counter"] = None
+    for key, md in (("exposure_us", "actual_exposure"), ("gain", "gain_level"),
+                    ("laser_power", "frame_laser_power"), ("emitter_mode", "frame_emitter_mode")):
+        out[key] = None                     # not reported for this frame: null, never guessed
+        m = getattr(rs.frame_metadata_value, md, None)
+        try:
+            if m is not None and f.supports_frame_metadata(m):
+                out[key] = int(f.get_frame_metadata(m))
+        except Exception:
+            pass
+    return out
+
+
+# depth-sensor options a capture may change temporarily (API name -> rs.option)
+SETTING_OPTIONS = ("visual_preset", "emitter_enabled", "enable_auto_exposure", "exposure", "gain",
+                   "laser_power", "depth_units")
+VISUAL_PRESETS = ("custom", "default", "hand", "high_accuracy", "high_density", "medium_density")
+
+
 class RealsenseCamera:
     # infrared modes of the D435 (from its stream profiles): Y8 is rectified by
     # the camera and runs together with depth (same resolution); Y16 is the
@@ -63,6 +92,9 @@ class RealsenseCamera:
         self.ir_res = None           # (w, h, fps) for IR; None = follow the depth stream (y8)
         self._has_depth = True
         self._has_color = True
+        self._gen = 0                # grab-thread generation (see stop())
+        self._thread = None
+        self._burst = None           # an active raw_burst collector (see raw_burst())
         self._ir_info = None         # IR intrinsics + stereo extrinsics, once streaming
         self._lock = threading.Lock()
         self._frames = None          # {"color": bgr u8, "depth": raw u16, "ts": float}
@@ -149,8 +181,12 @@ class RealsenseCamera:
             self._pipeline = pipeline
             self._running = True
             self._last_error = None
-            t = threading.Thread(target=self._loop, daemon=True,
-                                 name="realsense-grab")
+            self._gen += 1
+            # the thread owns THIS pipeline and generation: after a restart it
+            # cannot read from the new pipeline (no two threads grabbing)
+            t = threading.Thread(target=self._loop, args=(pipeline, self._gen), daemon=True,
+                                 name=f"realsense-grab-{self._gen}")
+            self._thread = t
             t.start()
             return True, None
         except Exception as e:
@@ -163,32 +199,70 @@ class RealsenseCamera:
             return False, str(e)
 
     def stop(self):
-        """Stop grabbing and release the USB device."""
+        """Stop grabbing and release the USB device. Returns only after the
+        grab thread has really exited, so a following start() (mode switch)
+        never has two threads grabbing."""
         self._running = False
-        time.sleep(0.1)  # let the grab loop leave wait_for_frames
+        self._gen += 1                     # the running thread's generation is now stale
         if self._pipeline is not None:
             try:
-                self._pipeline.stop()
+                self._pipeline.stop()      # also wakes the thread from wait_for_frames
             except Exception:
                 pass
             self._pipeline = None
+        t, self._thread = self._thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=6.0)            # wait_for_frames times out after 5 s at worst
+            if t.is_alive():
+                self._last_error = "previous grab thread did not exit"
         with self._lock:
             self._frames = None
 
-    def _loop(self):
-        while self._running:
+    def _loop(self, pipeline, gen):
+        while self._running and gen == self._gen:
             try:
-                frames = self._pipeline.wait_for_frames(timeout_ms=5000)
-                ir = None
-                if self.ir:                       # raw IR: before alignment
+                frames = pipeline.wait_for_frames(timeout_ms=5000)
+                if gen != self._gen:       # stopped / restarted while waiting
+                    return
+                ir = raw = None
+                if self.ir:                       # raw IR + raw depth: before alignment
                     l, r = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
                     if l and r:
                         ir = (np.asanyarray(l.get_data()).copy(), np.asanyarray(r.get_data()).copy())
+                        raw = {"ir_left": _frame_info(l), "ir_right": _frame_info(r)}
+                        d0 = frames.get_depth_frame()
+                        if d0:
+                            # native depth: same frameset, pixel-registered to the LEFT IR image
+                            raw["depth"] = _frame_info(d0)
+                            raw["depth_raw"] = np.asanyarray(d0.get_data()).copy()
+                        b = self._burst
+                        if b is not None and "depth_raw" in raw:
+                            # ONE exposure = identical hardware frame timestamps. Frame
+                            # numbers cannot tell: without the camera's per-frame metadata
+                            # they are host-side counters per stream (offsets of -1/0/+1
+                            # between depth and IR were measured, and equal numbers were
+                            # seen on frames 67 ms apart).
+                            tss = [raw[k]["timestamp_ms"] for k in ("ir_left", "ir_right", "depth")]
+                            with b["lock"]:
+                                if len(b["frames"]) < b["want"]:
+                                    if max(tss) - min(tss) < 0.01:
+                                        b["frames"].append({"ir_left": ir[0], "ir_right": ir[1],
+                                                            "depth": raw["depth_raw"],
+                                                            "meta": {k: raw[k] for k in ("ir_left", "ir_right", "depth")}})
+                                    else:
+                                        b["dropped"] += 1
+                                        b["dropped_frame_numbers"].append(
+                                            {k: {"frame_number": raw[k]["frame_number"],
+                                                 "timestamp_ms": raw[k]["timestamp_ms"]}
+                                             for k in ("ir_left", "ir_right", "depth")})
+                                    if len(b["frames"]) >= b["want"]:
+                                        b["done"].set()
                 if not self._has_depth:              # IR y16 mode: IR (+ color if any)
                     if ir is None:
                         continue
                     c = frames.get_color_frame() if self._has_color else None
-                    fr = {"ts": time.time(), "ir_left": ir[0], "ir_right": ir[1]}
+                    fr = {"ts": time.time(), "ir_left": ir[0], "ir_right": ir[1],
+                          "streams": {k: v for k, v in raw.items() if k != "depth_raw"}}
                     if c:
                         fr["color"] = np.asanyarray(c.get_data()).copy()
                     with self._lock:
@@ -209,8 +283,13 @@ class RealsenseCamera:
                                     "ts": time.time(), "id": self._seq}
                     if ir is not None:
                         self._frames["ir_left"], self._frames["ir_right"] = ir
+                        self._frames["counter_source"] = "hardware" if raw["ir_left"].get("hw_frame_counter") is not None else "host"
+                        self._frames["streams"] = {k: v for k, v in raw.items() if k != "depth_raw"}
+                        if "depth_raw" in raw:
+                            self._frames["depth_raw"] = raw["depth_raw"]
+                            self._frames["depth_units_m"] = self._depth_scale
             except Exception as e:
-                if self._running:
+                if self._running and gen == self._gen:
                     self._last_error = str(e)
                     time.sleep(0.2)
 
@@ -307,6 +386,129 @@ class RealsenseCamera:
                 "right_to_left": {"rotation_colmajor": rot, "translation_m": t},
                 "baseline_m": None if t is None else round(abs(t[0]), 6)}
 
+    # ---- depth-sensor settings (snapshot / temporary change / restore) ----
+    def settings(self):
+        """Current values + ranges of the depth-sensor options a capture may
+        change, plus the visual preset names."""
+        rs = _import_rs()
+        s = self._depth_sensor()
+        if s is None:
+            return None
+        out = {}
+        for name in SETTING_OPTIONS:
+            o = getattr(rs.option, name)
+            if not s.supports(o):
+                continue
+            r = s.get_option_range(o)
+            out[name] = {"value": float(s.get_option(o)), "min": r.min, "max": r.max, "step": r.step,
+                         "default": r.default, "read_only": bool(s.is_option_read_only(o))}
+        if "visual_preset" in out:
+            v = int(out["visual_preset"]["value"])
+            out["visual_preset"]["name"] = VISUAL_PRESETS[v] if 0 <= v < len(VISUAL_PRESETS) else None
+            out["visual_preset"]["names"] = list(VISUAL_PRESETS)
+        return out
+
+    def _snapshot(self, s, rs):
+        """Every writable option of the depth sensor (a preset changes several
+        at once, so a restore must cover all of them, not just the asked ones)."""
+        snap = {}
+        for o in s.get_supported_options():
+            try:
+                if not s.is_option_read_only(o):
+                    snap[o] = s.get_option(o)
+            except Exception:
+                pass
+        return snap
+
+    def _set(self, s, rs, name, value):
+        o = getattr(rs.option, name)
+        if not s.supports(o):
+            raise ValueError(f"{name} is not supported by this camera")
+        if name == "visual_preset" and isinstance(value, str):
+            value = value.strip().lower().replace(" ", "_").replace("-", "_")   # "High Accuracy" -> high_accuracy
+            if value not in VISUAL_PRESETS:
+                raise ValueError(f"visual_preset must be one of {list(VISUAL_PRESETS)} or 0..5")
+            value = VISUAL_PRESETS.index(value)
+        r = s.get_option_range(o)
+        v = float(value)
+        if not (r.min - 1e-9 <= v <= r.max + 1e-9):
+            raise ValueError(f"{name} must be in [{r.min}, {r.max}] (step {r.step})")
+        s.set_option(o, v)
+        if name == "depth_units":
+            self._depth_scale = float(s.get_option(o))
+
+    def apply_settings(self, changes):
+        """Apply `changes` (API names, see SETTING_OPTIONS) and return the
+        snapshot needed to undo them. Order: visual preset first (it resets
+        other options), then manual exposure implies auto exposure off."""
+        rs = _import_rs()
+        s = self._depth_sensor()
+        if s is None:
+            raise RuntimeError("camera not streaming")
+        unknown = set(changes) - set(SETTING_OPTIONS)
+        if unknown:
+            raise ValueError(f"unknown settings {sorted(unknown)}; allowed: {list(SETTING_OPTIONS)}")
+        snap = self._snapshot(s, rs)
+        snap_scale = self._depth_scale
+        try:
+            if "visual_preset" in changes:
+                self._set(s, rs, "visual_preset", changes["visual_preset"])
+            if ("exposure" in changes or "gain" in changes) and "enable_auto_exposure" not in changes:
+                self._set(s, rs, "enable_auto_exposure", 0)
+            for name in SETTING_OPTIONS:
+                if name != "visual_preset" and name in changes:
+                    self._set(s, rs, name, changes[name])
+        except Exception:
+            self.restore_settings((snap, snap_scale))
+            raise
+        return snap, snap_scale
+
+    def restore_settings(self, saved):
+        """Put every snapshotted option back (preset first, then the rest) and
+        read them back. Returns {"ok": bool, "differences": {...}}."""
+        rs = _import_rs()
+        snap, scale = saved
+        s = self._depth_sensor()
+        if s is None:
+            return {"ok": False, "differences": "camera not streaming"}
+        # preset first (it rewrites other options), auto exposure LAST: writing
+        # a manual exposure/gain switches auto exposure off in the firmware
+        order = sorted(snap, key=lambda o: 0 if o == rs.option.visual_preset else
+                       (2 if o == rs.option.enable_auto_exposure else 1))
+        for o in order:
+            try:
+                if abs(s.get_option(o) - snap[o]) > 1e-9:
+                    s.set_option(o, snap[o])
+            except Exception:
+                pass
+        diff = {}
+        for o in order:
+            try:
+                now = s.get_option(o)
+                if abs(now - snap[o]) > 1e-6:
+                    diff[str(o).split(".")[-1]] = {"wanted": snap[o], "now": now}
+            except Exception:
+                pass
+        self._depth_scale = float(s.get_option(rs.option.depth_units)) if s.supports(rs.option.depth_units) else scale
+        return {"ok": not diff, "differences": diff}
+
+    def wait_frames(self, after_id, n, timeout_s, match=None):
+        """Collect `n` consecutive framesets newer than `after_id` whose
+        metadata satisfies `match(streams) -> bool` (frames still taken with
+        the old settings are skipped). Returns the list of frames."""
+        got, last, t0 = [], after_id, time.time()
+        while len(got) < n and time.time() - t0 < timeout_s:
+            fr = self.latest()
+            if fr is None or fr.get("id", 0) <= last:
+                time.sleep(0.005)
+                continue
+            last = fr["id"]
+            if match is None or match(fr.get("streams") or {}):
+                got.append(fr)
+            else:
+                got = []                      # must be consecutive and all in effect
+        return got
+
     def set_ir_config(self, fmt=None, width=None, height=None, fps=None):
         """Switch the infrared mode (restarts the stream; validated against the
         device, previous mode restored on failure). fmt y8: rectified, with
@@ -337,6 +539,72 @@ class RealsenseCamera:
                 self.ensure_started()
             return False, err
         return True, None
+
+    def raw_burst(self, n, timeout_s):
+        """Every frameset from now on until `n` have left IR, right IR and raw
+        depth from the SAME exposure -- identical hardware frame timestamps
+        (others are dropped and counted).
+        Raw depth is taken before alignment: uint16 device units, no filter.
+        Returns {"frames": [...], "dropped": k, "dropped_frame_numbers": [...],
+        "complete": bool}."""
+        b = {"want": int(n), "frames": [], "dropped": 0, "dropped_frame_numbers": [],
+             "lock": threading.Lock(), "done": threading.Event()}
+        self._burst = b
+        try:
+            b["done"].wait(timeout_s)
+        finally:
+            self._burst = None
+        with b["lock"]:
+            return {"frames": list(b["frames"]), "dropped": b["dropped"],
+                    "dropped_frame_numbers": b["dropped_frame_numbers"][:100],
+                    "complete": len(b["frames"]) >= b["want"]}
+
+    def frame_counter_source(self):
+        """'hardware' if frames carry the camera's frame counter, 'host' if the
+        SDK counts per stream on this machine (no UVC metadata)."""
+        fr = self.latest() or {}
+        rs = _import_rs()
+        return fr.get("counter_source") or "unknown"
+
+    def device_info(self):
+        """Camera model, serial, firmware, depth intrinsics, depth_scale and the
+        advanced-mode JSON (None when advanced mode is disabled -- enabling it
+        resets the camera, so that is never done implicitly)."""
+        rs = _import_rs()
+        if self._pipeline is None:
+            return None
+        prof = self._pipeline.get_active_profile()
+        dev = prof.get_device()
+        out = {}
+        for key, ci in (("name", "name"), ("serial", "serial_number"), ("firmware", "firmware_version"),
+                        ("product_line", "product_line"), ("usb_type", "usb_type_descriptor")):
+            try:
+                out[key] = dev.get_info(getattr(rs.camera_info, ci))
+            except Exception:
+                out[key] = None
+        try:
+            i = prof.get_stream(rs.stream.depth).as_video_stream_profile().get_intrinsics()
+            out["depth_intrinsics"] = {"width": i.width, "height": i.height, "fx": i.fx, "fy": i.fy,
+                                       "ppx": i.ppx, "ppy": i.ppy, "model": str(i.model), "coeffs": list(i.coeffs)}
+        except Exception:
+            out["depth_intrinsics"] = None
+        out["depth_scale_m"] = float(dev.first_depth_sensor().get_depth_scale())
+        try:
+            adv = rs.rs400_advanced_mode(dev)
+            out["advanced_mode_enabled"] = bool(adv.is_enabled())
+            out["advanced_mode_json"] = adv.serialize_json() if adv.is_enabled() else None
+            if not adv.is_enabled():
+                out["advanced_mode_note"] = "advanced mode is disabled on the camera; enabling it resets the device, " \
+                                            "so it is not done automatically"
+        except Exception as e:
+            out["advanced_mode_enabled"], out["advanced_mode_json"] = None, None
+            out["advanced_mode_note"] = f"not available: {e}"
+        return out
+
+    def ir_frame(self):
+        """The latest frameset with IR (raw depth too when depth runs), or None."""
+        fr = self.latest()
+        return fr if fr is not None and "ir_left" in fr else None
 
     def ir_pair(self):
         """(left, right, frame id, ts) of the same frameset, or None."""
