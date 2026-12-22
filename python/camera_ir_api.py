@@ -33,6 +33,51 @@ import numpy as np
 from flask import Blueprint, Response, jsonify, request
 
 bp = Blueprint("camera_ir", __name__)
+
+# Shown by GET /help under optional_features -- ALSO when the feature is off
+# (then these endpoints do not exist, so this is the only place that says how
+# to turn it on). Keep it in step with the docstrings below.
+HELP = {
+    "what": "Raw left/right infrared images of the RealSense D435 (the stereo pair the depth is computed "
+            "from). Extra feature, OFF by default.",
+    "enable": [
+        "Start the server with FRANKA_CAMERA_IR=1, e.g.  FRANKA_CAMERA_IR=1 python3 restful.py",
+        "With the control panel:  sudo FRANKA_CAMERA_IR=1 tools/panel/start_panel.sh  (the panel passes it on to the server)",
+        "Check: GET /camera/info shows infrared_enabled: true. While off, the endpoints below answer 404.",
+    ],
+    "endpoints": {
+        "GET /camera/ir?side=left|right": "one IR image as lossless PNG (8-bit in y8, 16-bit in y16); headers X-Frame-Id, "
+                                          "X-Frame-TS (same ids as /camera/color and /camera/depth), X-IR-Format, X-IR-Emitter",
+        "GET /camera/ir_pair": "left + right from the SAME frameset as .npz: ir_left, ir_right, ir_format, frame_id, ts, "
+                               "emitter_enabled, left_fx..right_ppy (NaN when unrectified), right_to_left_rotation "
+                               "(column-major 3x3), right_to_left_translation_m, baseline_m",
+        "GET /camera/ir/modes": "every infrared mode the camera offers",
+        "GET /camera/ir/config": "current mode; with format=y8|y16&width=&height=&fps= switch it (stream restarts ~1 s; "
+                                 "checked against the device, previous mode restored on failure -> 400)",
+        "GET /camera/emitter?on=0|1": "read / switch the IR dot projector (off: clean IR images; on, the default: better depth "
+                                      "on plain surfaces)",
+    },
+    "formats": {
+        "y8 (default)": "8-bit, rectified by the camera; 424x240 .. 1280x720 at 6-90 fps (default 848x480 @ 15); depth runs "
+                        "at the same size and rate",
+        "y8 1280x800": "8-bit, full sensor, 6-30 fps; depth is OFF (depth has no such size)",
+        "y16": "16-bit, UNRECTIFIED calibration format, 640x400 or 1280x800 @ 15 fps; depth is OFF; no intrinsics from the SDK",
+    },
+    "examples": [
+        'curl -o left.png "http://<host>:5000/camera/ir?side=left"',
+        'curl -o pair.npz "http://<host>:5000/camera/ir_pair"',
+        'python: z = numpy.load(io.BytesIO(requests.get("http://<host>:5000/camera/ir_pair").content)); '
+        'left, right, b = z["ir_left"], z["ir_right"], float(z["baseline_m"])',
+        'curl "http://<host>:5000/camera/emitter?on=0"     # no dot pattern in the IR images',
+        'curl "http://<host>:5000/camera/ir/config?format=y16&width=1280&height=800&fps=15"   # unrectified 16-bit',
+        'curl "http://<host>:5000/camera/ir/config?format=y8&width=848&height=480&fps=15"     # back to the default',
+    ],
+    "notes": [
+        "IR images are NOT aligned to the color image; use the intrinsics/extrinsics in /camera/info -> infrared.",
+        "Color stays on in every mode; in y8 1280x800 and y16 the depth endpoints answer 503 and say why.",
+        "Only one process can open the camera at a time.",
+    ],
+}
 _camera = None
 _unavailable = None
 

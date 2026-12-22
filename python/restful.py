@@ -384,6 +384,7 @@ def api_help():
             "GET /camera/stream (MJPEG, browser-viewable) for a live view; /camera/color for a still; /camera/start and /camera/stop control the device.",
             "PUT /files/cad/part.stl (raw body) to store a CAD model on the server; GET /files?q=*.stl to find it.",
             "POST /scene/models {name, file, scale} to register it; POST /scene/objects {name, model, x,y,z, yaw} to place it; PUT /scene/objects/sync {source, objects:[...]} from a detector.",
+            "Optional extras (off unless the server is started for them, e.g. raw left/right infrared images): see optional_features below for what they do and how to turn them on.",
             "Scene API v2 for whole-scene pushes: GET /scene/info, POST /scene/batch (atomic, primitives + meshes, namespaces), /scene/acm, /scene/padding, /scene/snapshot; plan-only: POST /plan/check_state, /plan/dry_run, /plan/ik, /plan/check_trajectory, /plan/dry_run_sequence; GET /robot/tf, /robot/description.",
         ],
         "conventions": {
@@ -393,6 +394,11 @@ def api_help():
             "safety": "pushing the robot triggers a reflex -> outcome=stopped_external_force (no auto-retry); the hardware user-stop button always wins and software cannot clear it",
         },
         "endpoints": endpoints,
+        # extra features that are off unless the server is started for them:
+        # always described here, so clients can find out how to turn them on
+        "optional_features": {
+            "camera_infrared": {"enabled": CAMERA_IR, **__import__("camera_ir_api").HELP},
+        },
         "readme": "https://github.com/XiaoxiaoZ/Franka-Emika-Panda-robot-REST-api",
     }), 200
 
